@@ -1,0 +1,765 @@
+#
+# Copyright (c) 2026 Airbyte, Inc., all rights reserved.
+#
+
+import json
+import logging
+import ssl
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from types import SimpleNamespace
+from urllib.parse import parse_qsl
+
+import pytest
+import requests
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
+
+from airbyte_cdk.models import FailureType
+from airbyte_cdk.sources.declarative.auth import managed_oauth
+from airbyte_cdk.sources.declarative.auth.managed_oauth import (
+    MANAGED_CREDENTIALS_FILE_ENV,
+    ManagedCredentials,
+    ManagedOauth2Authenticator,
+)
+from airbyte_cdk.sources.declarative.auth.oauth import (
+    DeclarativeOauth2Authenticator,
+    DeclarativeSingleUseRefreshTokenOauth2Authenticator,
+)
+from airbyte_cdk.sources.declarative.models import (
+    OAuthAuthenticator as OAuthAuthenticatorModel,
+)
+from airbyte_cdk.sources.declarative.parsers.model_to_component_factory import (
+    ModelToComponentFactory,
+)
+from airbyte_cdk.sources.streams.http import HttpClient
+from airbyte_cdk.sources.streams.http.error_handlers import HttpStatusErrorHandler
+from airbyte_cdk.sources.streams.http.error_handlers.response_models import (
+    ErrorResolution,
+    ResponseAction,
+)
+from airbyte_cdk.sources.streams.http.requests_native_auth import Oauth2Authenticator
+from airbyte_cdk.sources.streams.http.requests_native_auth.abstract_oauth import (
+    MANAGED_CREDENTIAL_PLACEHOLDER,
+)
+from airbyte_cdk.utils import AirbyteTracedException
+from airbyte_cdk.utils.airbyte_secrets_utils import filter_secrets, update_secrets
+from airbyte_cdk.utils.datetime_helpers import ab_datetime_now
+
+TENANT = "7d1b6a30-2f43-4a0c-8a1e-5a1f6f0d1001"
+WORKSPACE = "7d1b6a30-2f43-4a0c-8a1e-5a1f6f0d2001"
+ATTEMPT = "0b9f5a52-6c0e-4a39-9a53-0c1f4b7f1a02"
+SECRET = "attempt_secret-0123456789ABCDEFGHIJKLMNOPQR"
+API_PATH = "/api"
+
+
+class AccountService:
+    """A local HTTP server that answers with queued responses, repeating the last one."""
+
+    def __init__(self, tls_context=None):
+        self.responses = []
+        self.requests = []
+        self.api_requests = []
+        self._lock = threading.Lock()
+        service = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers.get("Content-Length") or 0)).decode()
+                with service._lock:
+                    service.requests.append(
+                        SimpleNamespace(path=self.path, headers=dict(self.headers), body=body)
+                    )
+                    many = len(service.responses) > 1
+                    response = service.responses.pop(0) if many else service.responses[0]
+                if response is None:
+                    self.close_connection = True
+                    return
+                status, content, headers = response
+                self.reply(status, content, headers)
+
+            def do_GET(self):
+                service.api_requests.append(self.headers.get("Authorization"))
+                self.reply(401, {"error": "expired"}, {})
+
+            def reply(self, status, content, headers):
+                raw = content if isinstance(content, bytes) else json.dumps(content).encode()
+                self.send_response(status)
+                for name, value in headers.items():
+                    self.send_header(name, value)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, *args):
+                pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        # TLS refusals are expected in some tests and would print a traceback.
+        self._server.handle_error = lambda *args: None
+        if tls_context:
+            self._server.socket = tls_context.wrap_socket(self._server.socket, server_side=True)
+        scheme = "https" if tls_context else "http"
+        self.url = f"{scheme}://localhost:{self._server.server_address[1]}"
+        self.token_url = f"{self.url}/v1/credentials/token"
+        threading.Thread(target=self._server.serve_forever, args=(0.01,), daemon=True).start()
+
+    def answer(self, *responses):
+        self.responses = [
+            response if response is None else (*response, {})[:3] for response in responses
+        ]
+
+    def close(self):
+        self._server.shutdown()
+        self._server.server_close()
+
+
+def token(value="token-1", **changes):
+    return 200, {"access_token": value, "token_type": "Bearer", "expires_in": 60, **changes}
+
+
+@pytest.fixture
+def service():
+    service = AccountService()
+    service.answer(token())
+    yield service
+    service.close()
+
+
+@pytest.fixture(autouse=True)
+def isolated_state(monkeypatch):
+    monkeypatch.setattr(ManagedOauth2Authenticator, "_states", {})
+    monkeypatch.delenv(MANAGED_CREDENTIALS_FILE_ENV, raising=False)
+    update_secrets([])
+    yield
+    update_secrets([])
+
+
+@pytest.fixture
+def clock(monkeypatch):
+    """Replace waiting with a clock that moves by the requested time."""
+    clock = SimpleNamespace(now=1000.0, waits=[])
+
+    def sleep(seconds):
+        clock.waits.append(seconds)
+        clock.now += seconds
+
+    monkeypatch.setattr(
+        managed_oauth, "time", SimpleNamespace(sleep=sleep, monotonic=lambda: clock.now)
+    )
+    return clock
+
+
+def attempt_document(token_url, /, **changes):
+    oauth = {
+        "token_url": token_url,
+        "tenant_id": TENANT,
+        "workspace_id": WORKSPACE,
+        "client_id": ATTEMPT,
+        "client_secret": SECRET,
+        "expires_at": "2030-01-01T00:00:00Z",
+        "allow_http": True,
+        **changes,
+    }
+    return {"version": 1, "oauth": {k: v for k, v in oauth.items() if v is not ...}}
+
+
+@pytest.fixture
+def attempt_file(tmp_path, monkeypatch, service):
+    path = tmp_path / "managedCredentials.json"
+    monkeypatch.setenv(MANAGED_CREDENTIALS_FILE_ENV, str(path))
+    path.write_text(json.dumps(attempt_document(service.token_url)))
+    return path
+
+
+@pytest.fixture
+def authenticator(attempt_file):
+    return ManagedOauth2Authenticator(ManagedCredentials.from_environment())
+
+
+CONFIG = {
+    "client_id": "provider-id",
+    "client_secret": MANAGED_CREDENTIAL_PLACEHOLDER,
+    "refresh_token": MANAGED_CREDENTIAL_PLACEHOLDER,
+    "access_token": "saved-access-token",
+    "token_expiry_date": "2099-01-01T00:00:00Z",
+}
+
+
+def build(config=CONFIG, **changes):
+    definition = {
+        "type": "OAuthAuthenticator",
+        "token_refresh_endpoint": "http://127.0.0.1:1/provider-token",
+        "client_id": "{{ config['client_id'] }}",
+        "client_secret": "{{ config['client_secret'] }}",
+        "refresh_token": "{{ config['refresh_token'] }}",
+        **changes,
+    }
+    definition = {name: value for name, value in definition.items() if value is not ...}
+    return ModelToComponentFactory().create_component(
+        OAuthAuthenticatorModel, definition, dict(config)
+    )
+
+
+UPDATER = {
+    "refresh_token_updater": {
+        "refresh_token_config_path": ["refresh_token"],
+        "access_token_config_path": ["access_token"],
+        "token_expiry_date_config_path": ["token_expiry_date"],
+    }
+}
+
+
+class TestSelection:
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            pytest.param({}, id="refresh_token"),
+            pytest.param(UPDATER, id="refresh_token_and_updater"),
+            pytest.param({**UPDATER, "refresh_token": ...}, id="updater_only"),
+            pytest.param({"client_id": ..., "client_secret": ...}, id="no_client_login"),
+        ],
+    )
+    def test_refresh_token_logins_are_managed(self, attempt_file, changes):
+        assert isinstance(build(**changes), ManagedOauth2Authenticator)
+
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            pytest.param(
+                {"refresh_token": ..., "grant_type": "client_credentials"}, id="client_credentials"
+            ),
+            pytest.param(
+                {
+                    "use_profile_assertion": True,
+                    "profile_assertion": {
+                        "type": "JwtAuthenticator",
+                        "secret_key": "key",
+                        "algorithm": "HS256",
+                    },
+                },
+                id="profile_assertion",
+            ),
+        ],
+    )
+    def test_other_logins_keep_their_own_authenticator(self, attempt_file, changes):
+        assert type(build(**changes)) is DeclarativeOauth2Authenticator
+
+    @pytest.mark.parametrize("environment", ["unset", "empty", "missing_file"])
+    @pytest.mark.parametrize(
+        "changes, expected",
+        [
+            ({}, DeclarativeOauth2Authenticator),
+            (UPDATER, DeclarativeSingleUseRefreshTokenOauth2Authenticator),
+        ],
+    )
+    def test_without_an_attempt_file_nothing_changes(
+        self, monkeypatch, tmp_path, environment, changes, expected
+    ):
+        if environment != "unset":
+            path = "" if environment == "empty" else str(tmp_path / "absent" / "file.json")
+            monkeypatch.setenv(MANAGED_CREDENTIALS_FILE_ENV, path)
+        assert type(build(**changes)) is expected
+
+    def test_a_bad_attempt_file_never_falls_back(self, attempt_file):
+        attempt_file.write_text("{")
+        with pytest.raises(
+            AirbyteTracedException, match="managed credentials supplied to this job are invalid"
+        ):
+            build()
+
+
+class TestAttemptFile:
+    def test_reads_every_field(self, attempt_file, service, tmp_path):
+        ca_file = tmp_path / "ca.pem"
+        ca_file.write_text("certificate")
+        attempt_file.write_text(
+            json.dumps(attempt_document(service.token_url, ca_file=str(ca_file)))
+        )
+        assert ManagedCredentials.from_environment() == ManagedCredentials(
+            token_url=service.token_url,
+            tenant_id=TENANT,
+            workspace_id=WORKSPACE,
+            client_id=ATTEMPT,
+            client_secret=SECRET,
+            ca_file=str(ca_file),
+        )
+
+    def test_secret_is_not_in_the_representation(self, attempt_file):
+        assert SECRET not in repr(ManagedCredentials.from_environment())
+
+    @pytest.mark.parametrize(
+        "content",
+        [
+            pytest.param(b"", id="empty"),
+            pytest.param(b'{"version": 1, "client_secret": "' + SECRET.encode(), id="cut_short"),
+            pytest.param(b"\xff\xfe", id="not_text"),
+            pytest.param(b"[]", id="not_an_object"),
+            pytest.param(b'{"version": 1}', id="no_oauth"),
+            pytest.param(b'{"version": 1, "oauth": []}', id="oauth_not_an_object"),
+        ],
+    )
+    def test_malformed_files_fail(self, attempt_file, content):
+        attempt_file.write_bytes(content)
+        self.assert_rejected()
+
+    @pytest.mark.parametrize("version", [0, 2, "1", 1.0, True, None])
+    def test_unknown_versions_fail(self, attempt_file, service, version):
+        document = {**attempt_document(service.token_url), "version": version}
+        attempt_file.write_text(json.dumps(document))
+        self.assert_rejected()
+
+    def test_a_missing_version_fails(self, attempt_file, service):
+        document = attempt_document(service.token_url)
+        del document["version"]
+        attempt_file.write_text(json.dumps(document))
+        self.assert_rejected()
+
+    def test_an_unreadable_path_fails(self, monkeypatch, tmp_path):
+        monkeypatch.setenv(MANAGED_CREDENTIALS_FILE_ENV, str(tmp_path))
+        self.assert_rejected()
+
+    @pytest.mark.parametrize(
+        "field", ["token_url", "tenant_id", "workspace_id", "client_id", "client_secret"]
+    )
+    @pytest.mark.parametrize("value", [..., None, "", 5, "not valid"])
+    def test_required_fields(self, attempt_file, service, field, value):
+        attempt_file.write_text(json.dumps(attempt_document(service.token_url, **{field: value})))
+        self.assert_rejected()
+
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {"expires_at": ...},
+            {"expires_at": "soon"},
+            {"expires_at": "2030-01-01T00:00:00"},
+            {"client_secret": SECRET + "x"},
+            {"client_secret": SECRET[:-1]},
+            {"client_secret": SECRET[:-1] + "!"},
+            {"ca_file": "/does/not/exist.pem"},
+            {"ca_file": 5},
+            {"allow_http": "true"},
+            {"allow_http": 1},
+            {"allow_http": False},
+            {"allow_http": ...},
+            {"token_url": "ftp://accounts.test/token"},
+            {"token_url": "https:///token"},
+            {"token_url": "https://accounts.test:port/token"},
+            {"token_url": "https://user:password@accounts.test/token"},
+            {"token_url": "https://accounts.test/token?tenant=1"},
+            {"token_url": "https://accounts.test/token#part"},
+        ],
+        ids=str,
+    )
+    def test_invalid_values(self, attempt_file, service, changes):
+        attempt_file.write_text(json.dumps(attempt_document(service.token_url, **changes)))
+        self.assert_rejected()
+
+    def test_https_needs_no_permission(self, attempt_file):
+        url = "https://accounts.test/v1/credentials/token"
+        attempt_file.write_text(json.dumps(attempt_document(url, allow_http=...)))
+        assert ManagedCredentials.from_environment().token_url == url
+
+    def test_nanosecond_timestamps_are_accepted(self, attempt_file, service):
+        document = attempt_document(service.token_url, expires_at="2030-01-01T00:00:00.123456789Z")
+        attempt_file.write_text(json.dumps(document))
+        assert ManagedCredentials.from_environment()
+
+    @staticmethod
+    def assert_rejected():
+        with pytest.raises(AirbyteTracedException) as error:
+            ManagedCredentials.from_environment()
+        assert error.value.failure_type == FailureType.system_error
+        assert SECRET not in str(error.value) + str(error.value.message)
+        assert error.value.__cause__ is None
+
+
+class TestRequest:
+    def test_sends_exactly_the_contract_fields(self, service, authenticator):
+        assert authenticator.get_auth_header() == {"Authorization": "Bearer token-1"}
+
+        (request,) = service.requests
+        assert request.path == "/v1/credentials/token"
+        assert request.headers["Content-Type"] == "application/x-www-form-urlencoded"
+        assert sorted(parse_qsl(request.body, strict_parsing=True)) == [
+            ("client_id", ATTEMPT),
+            ("client_secret", SECRET),
+            ("grant_type", "client_credentials"),
+            ("tenant_id", TENANT),
+            ("workspace_id", WORKSPACE),
+        ]
+
+    def test_ignores_the_manifest_and_saved_tokens(self, service, attempt_file):
+        authenticator = build(
+            **UPDATER,
+            access_token_name="custom_token",
+            expires_in_name="custom_expiry",
+            grant_type="custom_grant",
+            scopes=["everything"],
+            refresh_request_body={"extra": "field"},
+            refresh_request_headers={"Authorization": "Basic manifest", "X-Extra": "1"},
+            send_refresh_request_as_query_params=True,
+        )
+        assert authenticator.get_auth_header() == {"Authorization": "Bearer token-1"}
+        (request,) = service.requests
+        assert len(parse_qsl(request.body)) == 5
+        assert "Authorization" not in request.headers and "X-Extra" not in request.headers
+        assert "?" not in request.path
+
+    def test_never_emits_a_config_message(self, service, attempt_file, capsys):
+        build(**UPDATER).get_auth_header()
+        assert "CONNECTOR_CONFIG" not in capsys.readouterr().out
+
+    def test_a_netrc_login_is_not_sent(self, service, authenticator, tmp_path, monkeypatch):
+        netrc = tmp_path / "netrc"
+        netrc.write_text("machine localhost login user password secret\n")
+        netrc.chmod(0o600)
+        monkeypatch.setenv("NETRC", str(netrc))
+        requests.post(service.token_url)
+        assert "Authorization" in service.requests.pop().headers  # The file is in effect.
+
+        authenticator.get_auth_header()
+        assert "Authorization" not in service.requests[0].headers
+
+    @pytest.mark.parametrize("status", [301, 302, 307, 308])
+    def test_redirects_are_not_followed(self, service, authenticator, clock, status):
+        service.answer((status, {}, {"Location": f"{service.url}/elsewhere"}))
+        assert_failure(authenticator, FailureType.system_error)
+        assert [request.path for request in service.requests] == ["/v1/credentials/token"]
+
+
+class TestTokenLifetime:
+    def test_a_token_is_reused_until_it_expires(self, service, authenticator):
+        service.answer(token("token-1"), token("token-2"))
+        assert [authenticator.get_access_token() for _ in range(3)] == ["token-1"] * 3
+        authenticator.set_token_expiry_date(ab_datetime_now() - timedelta(seconds=1))
+        assert authenticator.get_access_token() == "token-2"
+        assert len(service.requests) == 2
+
+    @pytest.mark.parametrize(
+        "changes, seconds",
+        [({"expires_in": 90}, 90), ({"expires_in": None}, 3600)],
+    )
+    def test_lifetime(self, service, authenticator, changes, seconds):
+        service.answer(token(**changes))
+        self.assert_lifetime(authenticator, seconds)
+
+    def test_a_missing_lifetime_means_one_hour(self, service, authenticator):
+        service.answer((200, {"access_token": "token-1", "token_type": "Bearer"}))
+        self.assert_lifetime(authenticator, 3600)
+
+    def test_a_huge_lifetime_is_limited(self, service, authenticator):
+        service.answer(token(expires_in=10**30))
+        self.assert_lifetime(authenticator, 365 * 24 * 3600)
+
+    @staticmethod
+    def assert_lifetime(authenticator, seconds):
+        before = ab_datetime_now()
+        authenticator.get_access_token()
+        lifetime = authenticator.get_token_expiry_date() - before
+        assert timedelta(seconds=seconds) <= lifetime < timedelta(seconds=seconds + 5)
+
+    @pytest.mark.parametrize(
+        "response",
+        [
+            (200, b"not json"),
+            (200, []),
+            (200, {"token_type": "Bearer"}),
+            token(value=""),
+            token(value=5),
+            token(token_type="mac"),
+            token(token_type=None),
+            token(expires_in=0),
+            token(expires_in=-1),
+            token(expires_in="60"),
+            token(expires_in=True),
+        ],
+        ids=str,
+    )
+    def test_invalid_success_responses_fail(self, service, authenticator, clock, response):
+        service.answer(response)
+        assert_failure(authenticator, FailureType.system_error)
+        assert len(service.requests) == 1
+
+
+class TestErrors:
+    @pytest.mark.parametrize(
+        "status, code",
+        [(400, "invalid_request"), (401, "invalid_client"), (403, "access_denied")],
+    )
+    def test_refused_access_is_not_retried(self, service, authenticator, clock, status, code):
+        service.answer((status, {"error": code}))
+        error = assert_failure(authenticator, FailureType.config_error)
+        assert "Reconnect the account" in error.message
+        assert error.internal_message.endswith(f"HTTP {status}, {code}")
+        assert len(service.requests) == 1 and clock.waits == []
+
+    def test_other_error_content_is_not_reported(self, service, authenticator, clock):
+        service.answer((401, {"error": "leaked-value", "detail": "leaked-value"}))
+        error = assert_failure(authenticator, FailureType.config_error)
+        assert "leaked-value" not in error.internal_message
+
+    @pytest.mark.parametrize(
+        "failure",
+        [
+            (429, {"error": "temporarily_unavailable"}),
+            (503, {"error": "temporarily_unavailable"}),
+            (504, b"<html>gateway</html>"),
+            None,
+        ],
+        ids=["429", "503", "504", "dropped_connection"],
+    )
+    def test_temporary_failures_are_retried(self, service, authenticator, clock, failure):
+        service.answer(failure, failure, token())
+        assert authenticator.get_access_token() == "token-1"
+        assert len(service.requests) == 3 and len(clock.waits) == 2
+
+    def test_retries_stop_after_five_minutes(self, service, authenticator, clock):
+        service.answer((503, {"error": "temporarily_unavailable"}))
+        error = assert_failure(authenticator, FailureType.transient_error)
+        assert "Try again later" in error.message
+        assert 240 < sum(clock.waits) <= 300
+
+    def test_an_unreachable_service_is_a_temporary_failure(self, service, authenticator, clock):
+        service.close()
+        assert_failure(authenticator, FailureType.transient_error)
+        assert len(clock.waits) > 1
+
+    def test_waiting_streams_share_one_retry_period(self, service, authenticator, clock):
+        service.answer((503, {}))
+        assert_failure(authenticator, FailureType.transient_error)
+        requested = len(service.requests)
+
+        for _ in range(5):
+            assert_failure(authenticator, FailureType.transient_error)
+        assert len(service.requests) >= requested + 5  # Each stream still gets one try.
+        assert sum(clock.waits) <= 300
+
+    def test_a_later_outage_gets_its_own_retry_period(self, service, authenticator, clock):
+        service.answer((503, {}))
+        assert_failure(authenticator, FailureType.transient_error)
+        clock.now += 3600
+        service.answer((503, {}), (503, {}), token())
+        assert authenticator.get_access_token() == "token-1"
+
+    def test_success_ends_the_outage(self, service, authenticator, clock):
+        service.answer((503, {}), token("token-1"), (503, {}), token("token-2"))
+        authenticator.get_access_token()
+        clock.now += 299
+        authenticator.refresh_and_set_access_token()
+        assert authenticator.get_access_token() == "token-2"
+
+    def test_retry_after_seconds(self, service, authenticator, clock):
+        service.answer((429, {}, {"Retry-After": "120"}), token())
+        authenticator.get_access_token()
+        assert clock.waits == [120]
+
+    def test_retry_after_date(self, service, authenticator, clock):
+        retry_at = datetime.now(timezone.utc) + timedelta(seconds=100)
+        header = {"Retry-After": format_datetime(retry_at, usegmt=True)}
+        service.answer((503, {}, header), token())
+        authenticator.get_access_token()
+        assert 90 < clock.waits[0] <= 100
+
+    @pytest.mark.parametrize("value", ["soon", "-5", "Wed, 01 Jan 2020 00:00:00 GMT", ""])
+    def test_unusable_retry_after_uses_the_backoff(self, service, authenticator, clock, value):
+        service.answer((429, {}, {"Retry-After": value}), token())
+        authenticator.get_access_token()
+        assert 0 < clock.waits[0] <= 1
+
+    def test_a_retry_after_past_the_limit_fails_at_once(self, service, authenticator, clock):
+        service.answer((429, {}, {"Retry-After": "301"}))
+        assert_failure(authenticator, FailureType.transient_error)
+        assert clock.waits == [] and len(service.requests) == 1
+
+    @pytest.mark.parametrize("status", [404, 405, 418])
+    def test_other_statuses_fail_without_a_retry(self, service, authenticator, clock, status):
+        service.answer((status, {}))
+        assert_failure(authenticator, FailureType.system_error)
+        assert len(service.requests) == 1
+
+
+class TestSharing:
+    def test_streams_share_one_token(self, service, attempt_file):
+        assert {build().get_access_token() for _ in range(5)} == {"token-1"}
+        assert len(service.requests) == 1
+
+    def test_concurrent_streams_renew_once(self, service, attempt_file):
+        service.answer(token("token-1"), token("token-2"), token("token-3"))
+        streams = [build() for _ in range(8)]
+        barrier = threading.Barrier(len(streams))
+
+        def read(stream):
+            barrier.wait()
+            return stream.get_access_token()
+
+        with ThreadPoolExecutor(len(streams)) as pool:
+            assert set(pool.map(read, streams)) == {"token-1"}
+            streams[0].set_token_expiry_date(ab_datetime_now() - timedelta(seconds=1))
+            assert set(pool.map(read, streams)) == {"token-2"}
+        assert len(service.requests) == 2
+
+    def test_another_attempt_gets_its_own_token(self, service, attempt_file):
+        service.answer(token("token-1"), token("token-2"))
+        first = build()
+        document = attempt_document(service.token_url, client_id=WORKSPACE)
+        attempt_file.write_text(json.dumps(document))
+        assert [first.get_access_token(), build().get_access_token()] == ["token-1", "token-2"]
+
+
+class TestRejectedToken:
+    """The API answers 401 to every request, whatever the token."""
+
+    @pytest.mark.parametrize("second_token", ["token-1", "token-2"])
+    def test_a_rejected_token_is_renewed_once(self, service, authenticator, second_token):
+        service.answer(token("token-1"), token(second_token))
+        refresh = ErrorResolution(
+            ResponseAction.REFRESH_TOKEN_THEN_RETRY, FailureType.transient_error, "expired"
+        )
+        client = HttpClient(
+            name="stream",
+            logger=logging.getLogger("airbyte"),
+            authenticator=authenticator,
+            error_handler=HttpStatusErrorHandler(
+                logging.getLogger("airbyte"), error_mapping={401: refresh}, max_retries=5
+            ),
+        )
+        with pytest.raises(AirbyteTracedException, match="rejected"):
+            client.send_request("GET", service.url + API_PATH, request_kwargs={})
+        assert len(service.requests) == 2
+        assert service.api_requests == ["Bearer token-1", f"Bearer {second_token}"]
+
+
+class TestSecrets:
+    def test_secrets_are_filtered_after_the_list_is_replaced(self, authenticator):
+        update_secrets(["config-secret"])
+        authenticator.get_auth_header()
+        assert filter_secrets(f"{SECRET} token-1 config-secret") == "**** **** ****"
+
+        update_secrets([])
+        authenticator.get_auth_header()
+        assert filter_secrets("token-1") == "****"
+
+    def test_nothing_secret_is_logged(self, service, authenticator, clock, caplog):
+        caplog.set_level(logging.DEBUG, logger="airbyte")
+        service.answer((503, {}), token())
+        authenticator.get_access_token()
+        assert "Retrying in" in caplog.text
+        assert SECRET not in caplog.text and "token-1" not in caplog.text
+
+    def test_a_failure_does_not_carry_the_secret(self, service, authenticator, clock):
+        service.close()
+        error = assert_failure(authenticator, FailureType.transient_error)
+        assert SECRET not in error.as_airbyte_message().trace.error.stack_trace
+        assert SECRET not in error.internal_message
+
+
+class TestPlaceholder:
+    @pytest.mark.parametrize("changes", [{}, UPDATER], ids=["refresh_token", "updater"])
+    @pytest.mark.parametrize("in_query", [True, False])
+    def test_declarative_logins_never_contact_the_provider(self, service, changes, in_query):
+        config = {**CONFIG, "token_expiry_date": "2020-01-01T00:00:00Z"}
+        authenticator = build(
+            config,
+            **changes,
+            token_refresh_endpoint=service.token_url,
+            send_refresh_request_as_query_params=in_query,
+        )
+        self.assert_refused(authenticator, service)
+
+    def test_the_provider_is_not_contacted_when_the_file_is_missing(
+        self, service, attempt_file, monkeypatch
+    ):
+        attempt_file.unlink()
+        self.assert_refused(build(token_refresh_endpoint=service.token_url), service)
+
+    @pytest.mark.parametrize("field", ["client_id", "client_secret", "refresh_token"])
+    def test_python_connectors_are_covered(self, service, field):
+        login = {"client_id": "id", "client_secret": "secret", "refresh_token": "refresh"}
+        login[field] = MANAGED_CREDENTIAL_PLACEHOLDER
+        self.assert_refused(Oauth2Authenticator(service.token_url, **login), service)
+
+    def test_a_placeholder_in_a_header_is_refused(self, service):
+        authenticator = Oauth2Authenticator(
+            service.token_url,
+            "id",
+            "secret",
+            "refresh",
+            refresh_request_headers={"X-Secret": f"key {MANAGED_CREDENTIAL_PLACEHOLDER}"},
+        )
+        self.assert_refused(authenticator, service)
+
+    def test_real_secrets_still_reach_the_provider(self, service):
+        authenticator = Oauth2Authenticator(service.token_url, "id", "secret", "refresh")
+        assert authenticator.get_access_token() == "token-1"
+
+    @staticmethod
+    def assert_refused(authenticator, service):
+        with pytest.raises(AirbyteTracedException, match="uses a managed account") as error:
+            authenticator.get_auth_header()
+        assert error.value.failure_type == FailureType.config_error
+        assert service.requests == []
+
+
+class TestCertificates:
+    @pytest.fixture
+    def secure_service(self, tmp_path):
+        """An HTTPS server for `localhost` whose certificate only `ca.pem` vouches for."""
+        key = ec.generate_private_key(ec.SECP256R1())
+        name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+        now = datetime.now(timezone.utc)
+        certificate = (
+            x509.CertificateBuilder()
+            .subject_name(name)
+            .issuer_name(name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(minutes=5))
+            .not_valid_after(now + timedelta(hours=1))
+            .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), False)
+            .add_extension(x509.BasicConstraints(ca=True, path_length=None), True)
+            .sign(key, hashes.SHA256())
+        )
+        ca_file, key_file = tmp_path / "ca.pem", tmp_path / "key.pem"
+        ca_file.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+        key_file.write_bytes(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.PKCS8,
+                serialization.NoEncryption(),
+            )
+        )
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(ca_file, key_file)
+        service = AccountService(context)
+        service.answer(token())
+        yield SimpleNamespace(service=service, ca_file=str(ca_file))
+        service.close()
+
+    @pytest.mark.parametrize("trusted", [True, False])
+    def test_only_a_trusted_certificate_is_accepted(
+        self, secure_service, attempt_file, clock, trusted
+    ):
+        changes = {"ca_file": secure_service.ca_file} if trusted else {}
+        document = attempt_document(secure_service.service.token_url, allow_http=False, **changes)
+        attempt_file.write_text(json.dumps(document))
+        authenticator = ManagedOauth2Authenticator(ManagedCredentials.from_environment())
+        if trusted:
+            assert authenticator.get_access_token() == "token-1"
+        else:
+            error = assert_failure(authenticator, FailureType.transient_error)
+            assert "SSLError" in error.internal_message
+            assert secure_service.service.requests == []
+
+
+def assert_failure(authenticator, failure_type):
+    with pytest.raises(AirbyteTracedException) as error:
+        authenticator.get_access_token()
+    assert error.value.failure_type == failure_type
+    return error.value

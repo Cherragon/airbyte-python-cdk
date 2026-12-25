@@ -184,3 +184,11 @@ def test_secrets_added_are_filtered():
     add_to_secrets(ADDED_SECRET)
     filtered = filter_secrets(sensitive_str)
     assert filtered == f"**** {NOT_SECRET_VALUE}"
+
+
+def test_adding_a_secret_again_does_not_grow_the_list():
+    secrets = []
+    update_secrets(secrets)
+    for _ in range(3):
+        add_to_secrets("repeated_secret")
+    assert secrets == ["repeated_secret"]

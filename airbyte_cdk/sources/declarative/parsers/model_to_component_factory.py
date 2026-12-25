@@ -64,6 +64,10 @@ from airbyte_cdk.sources.declarative.auth.declarative_authenticator import (
     NoAuth,
 )
 from airbyte_cdk.sources.declarative.auth.jwt import JwtAlgorithm
+from airbyte_cdk.sources.declarative.auth.managed_oauth import (
+    ManagedCredentials,
+    ManagedOauth2Authenticator,
+)
 from airbyte_cdk.sources.declarative.auth.oauth import (
     DeclarativeSingleUseRefreshTokenOauth2Authenticator,
 )
@@ -3386,7 +3390,14 @@ class ModelToComponentFactory:
 
     def create_oauth_authenticator(
         self, model: OAuthAuthenticatorModel, config: Config, **kwargs: Any
-    ) -> DeclarativeOauth2Authenticator:
+    ) -> DeclarativeOauth2Authenticator | ManagedOauth2Authenticator:
+        managed_credentials = ManagedCredentials.from_environment()
+        uses_refresh_token = (
+            model.refresh_token is not None or model.refresh_token_updater is not None
+        )
+        if managed_credentials and uses_refresh_token and not model.use_profile_assertion:
+            return ManagedOauth2Authenticator(managed_credentials)
+
         profile_assertion = (
             self._create_component_from_model(model.profile_assertion, config=config)
             if model.profile_assertion

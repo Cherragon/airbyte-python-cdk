@@ -26,6 +26,10 @@ from ..exceptions import DefaultBackoffException
 logger = logging.getLogger("airbyte")
 _NOOP_MESSAGE_REPOSITORY = NoopMessageRepository()
 
+# The platform saves this text in place of the OAuth secrets of an account managed by an external
+# account service. It is never a usable credential.
+MANAGED_CREDENTIAL_PLACEHOLDER = "cherragon-managed-credential"
+
 # Provider error codes that lead `error_description`, e.g. Microsoft Entra's `AADSTS50173`.
 # Only the code is appended to the user-facing message: it is the entire grouping key, and unlike
 # the surrounding prose it is identical on every attempt at the same failure.
@@ -49,6 +53,10 @@ class ResponseKeysMaxRecurtionReached(AirbyteTracedException):
     Raised when the max level of recursion is reached, when trying to
     find-and-get the target key, during the `_make_handled_request`
     """
+
+
+class ManagedCredentialUnavailableError(AirbyteTracedException):
+    """Raised when a managed account's placeholder would be sent to an OAuth provider as a secret."""
 
 
 class AbstractOauth2Authenticator(AuthBase):
@@ -470,12 +478,16 @@ class AbstractOauth2Authenticator(AuthBase):
             Exception: For any other exceptions that occur during the request.
         """
         try:
+            body = self.build_refresh_request_body()
+            headers = self.build_refresh_request_headers()
+            params = self.build_refresh_request_query_params()
+            self._reject_managed_credential_placeholder(body, headers, params)
             response = requests.request(
                 method="POST",
                 url=self.get_token_refresh_endpoint(),  # type: ignore # returns None, if not provided, but str | bytes is expected.
-                data=self.build_refresh_request_body(),
-                headers=self.build_refresh_request_headers(),
-                params=self.build_refresh_request_query_params(),
+                data=body,
+                headers=headers,
+                params=params,
             )
 
             if not response.ok:
@@ -537,12 +549,27 @@ class AbstractOauth2Authenticator(AuthBase):
                     failure_type=FailureType.config_error,
                 ) from e
             raise
+        except ManagedCredentialUnavailableError:
+            raise
         except Exception as e:
             raise AirbyteTracedException(
                 message="OAuth access token refresh request failed.",
                 internal_message=f"Unexpected error during OAuth token refresh: {e}",
                 failure_type=FailureType.system_error,
             ) from e
+
+    @staticmethod
+    def _reject_managed_credential_placeholder(
+        *request_parts: Optional[Mapping[str, Any]],
+    ) -> None:
+        """Fail before the request is sent when it carries a managed account's placeholder."""
+        for part in request_parts:
+            if any(MANAGED_CREDENTIAL_PLACEHOLDER in str(value) for value in (part or {}).values()):
+                raise ManagedCredentialUnavailableError(
+                    message="This connection uses a managed account, but this job was not given access to it. Run the job again, or reconnect the account.",
+                    internal_message="An OAuth refresh request contained the managed credential placeholder. The provider was not contacted.",
+                    failure_type=FailureType.config_error,
+                )
 
     def _is_refresh_token_error_response(
         self, response: requests.Response, response_content: Any
