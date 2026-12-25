@@ -5,7 +5,10 @@
 """Rebuild a published low-code connector on a local base image, for local use only.
 
 The published manifest.yaml and components.py (when the connector has one) are copied byte for byte.
-Their digests, and the base image's, are written to the image's labels and printed as JSON.
+Their digests, and the base image's, are written to the image's labels and printed as JSON. The
+connector's metadata.yaml says whether it has custom code, which is published as components.zip.
+
+Run it with the project's environment, for example with `poetry run`.
 
 Usage: build_managed_connector.py CONNECTOR VERSION BASE_IMAGE TAG
 Example: build_managed_connector.py source-gmail 1.0.2 \
@@ -13,29 +16,49 @@ Example: build_managed_connector.py source-gmail 1.0.2 \
 """
 
 import argparse
+import base64
 import hashlib
+import io
 import json
 import re
 import subprocess
 import tempfile
-import urllib.error
 import urllib.request
+import zipfile
 from pathlib import Path
-from typing import Optional
+
+import yaml
 
 SOURCE = "https://connectors.airbyte.com/files/metadata/airbyte"
 PACKAGE = "/airbyte/integration_code/source_declarative_manifest"
 LABEL = "io.cherragon.connector"
+CUSTOM_CODE_REFERENCE = b"source_declarative_manifest.components."
 
 
-def download(url: str, *, optional: bool = False) -> Optional[bytes]:
-    try:
-        with urllib.request.urlopen(url, timeout=60) as response:
-            return bytes(response.read())
-    except urllib.error.HTTPError as error:
-        if optional and error.code == 404:
-            return None
-        raise
+def download(url: str) -> bytes:
+    with urllib.request.urlopen(url, timeout=60) as response:
+        return bytes(response.read())
+
+
+def published_files(connector: str, version: str) -> dict[str, bytes]:
+    """The connector's manifest.yaml, and its components.py when its metadata says it has one."""
+    url = f"{SOURCE}/{connector}/{version}"
+    files = {"manifest.yaml": download(f"{url}/manifest.yaml")}
+    metadata = yaml.safe_load(download(f"{url}/metadata.yaml"))["data"]
+    components = (metadata.get("generated") or {}).get("pythonComponents") or {}
+    if not components.get("required"):
+        if CUSTOM_CODE_REFERENCE in files["manifest.yaml"]:
+            raise SystemExit("The manifest uses custom code, but the metadata does not list any.")
+        return files
+
+    archive = download(f"{url}/components.zip")
+    if base64.b64encode(hashlib.sha256(archive).digest()).decode() != components["sha256"]:
+        raise SystemExit("components.zip does not match the checksum in the connector's metadata.")
+    with zipfile.ZipFile(io.BytesIO(archive)) as contents:
+        if contents.read("manifest.yaml") != files["manifest.yaml"]:
+            raise SystemExit("components.zip was published with a different manifest.yaml.")
+        files["components.py"] = contents.read("components.py")
+    return files
 
 
 def docker(*args: str) -> str:
@@ -49,10 +72,7 @@ def digest(content: bytes) -> str:
 
 
 def build(connector: str, version: str, base_image: str, tag: str) -> dict[str, object]:
-    manifest = download(f"{SOURCE}/{connector}/{version}/manifest.yaml")
-    components = download(f"{SOURCE}/{connector}/{version}/components.py", optional=True)
-    files = {"manifest.yaml": manifest, "components.py": components}
-    contents = {name: content for name, content in files.items() if content is not None}
+    contents = published_files(connector, version)
     inputs = {name: digest(content) for name, content in contents.items()}
     base_id = docker("image", "inspect", base_image, "--format", "{{.Id}}")
 
