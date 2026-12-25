@@ -146,7 +146,7 @@ The workflows are Airbyte's and are not ready for Cherragon.
 | `publish.yml`                                      | **Must not run as is.** A `v*` tag starts it, and it targets Airbyte's PyPI project and Docker Hub names |
 | Slack, triage, welcome and Devin workflows         | No; they need Airbyte secrets                                                                            |
 
-GitHub Actions is enabled on the fork. Airbyte's publishing uses short-lived tokens tied to its own accounts, so a publish from the fork should be refused. That was not tested. Do not push `v*` tags to the fork until the workflow is replaced.
+GitHub Actions is allowed in the fork's settings, but on 2026-12-25 GitHub listed no workflows and no runs there, and the pull request for this baseline started no checks. Forks usually need an administrator to enable workflows once in the Actions tab. Airbyte's publishing uses short-lived tokens tied to its own accounts, so a publish from the fork should be refused. That was not tested. Do not push `v*` tags to the fork until the workflow is replaced.
 
 **Licences.** The CDK is MIT, so keep `LICENSE.txt` and its copyright notice in anything redistributed. Most packages in the images declare MIT, BSD or Apache licences. These need a licence review before images are distributed:
 
