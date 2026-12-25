@@ -105,6 +105,8 @@ Use a clean clone for the manifest-server image: its Dockerfile copies the whole
 
 ### Versions
 
+The platform source is `63d665f6442d2b821fe3ed2a33b209c1b4132da3`, provisional until the joint review. ABF-00-P notes it was committed during the upstream CI compromise window, so reviewers may choose the earlier `1602d556e574b9bd60732a2828432d0a3343abd4`. All three CDK pins are 7.28.2 at both commits. The other platform findings here were checked only at the first.
+
 | Consumer                                           | 7.28.2                   | 7.50.4           | 7.53.0           |
 | -------------------------------------------------- | ------------------------ | ---------------- | ---------------- |
 | Platform source pins (schema, client, chart)       | Match                    | Change 3 pins    | Change 3 pins    |
@@ -120,6 +122,8 @@ The 10 connectors that fail on 7.28.2 are aircall, amplitude, ashby, braze, gith
 
 The change only adds: 8 new definitions, no removals and no newly required fields. Existing manifests stay valid, but a manifest that uses the new features needs the newer runtime. From 7.50.4 to 7.53.0 the only structural addition is `optional_extract_output`, which the platform's OAuth handler must process. The platform source does not contain that name, so do not use it yet.
 
+The runtime is stricter in one case since 7.50.4. A `CursorPagination` whose `stop_condition` or `cursor_value` reads `page_size` without declaring one now fails when the connector is built. On 7.28.2 there is no such check. None of the 513 bundled manifests does this, but custom manifests might.
+
 ### Manifest server API, 7.28.2 to 7.53.0
 
 - Three calls gain an optional `X-Airbyte-Builder-Request-Id` header. `RequestContext` gains two optional fields.
@@ -131,7 +135,10 @@ The change only adds: 8 new definitions, no removals and no newly required field
 ### Rules the platform imposes on our images
 
 - Versions must be plain `X.Y.Z`. The platform ignores a tag such as `7.53.0-cherragon.1`.
-- The name `airbyte/source-declarative-manifest` is hard-coded in the platform.
+- The name `airbyte/source-declarative-manifest` is hard-coded in the platform. The manifest-server repository name can be set in the chart.
+- Both images need `linux/amd64` and `linux/arm64` builds from the same commit, with an index digest for each. Put the Cherragon identity in image labels.
+- The web app build downloads the declarative schema from the PyPI source distribution, and the web app looks up the latest `airbyte-cdk` on PyPI. An unpublished Cherragon version would need a platform change or a local schema file.
+- One 7.x runtime does not replace the older ones. Of the 513 bundled connectors, 468 use a CDK 7 base image, 42 use CDK 6 and 3 use CDK 5, so those upstream images must stay available.
 - The manifest-server version given to the job runner is the image tag, so the tag must be the true CDK version.
 - The platform uses protocol library 0.19.0 and the CDK uses 0.17.1. ABF-00-P records support for protocol 0.0.0 to 0.3.0. No end-to-end platform run was made.
 

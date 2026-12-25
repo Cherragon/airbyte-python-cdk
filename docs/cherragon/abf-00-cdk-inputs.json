@@ -82,6 +82,8 @@
   "platform": {
     "repository": "Cherragon/airbyte-platform",
     "commit": "63d665f6442d2b821fe3ed2a33b209c1b4132da3",
+    "commit_status": "provisional; pending joint ABF-00 review",
+    "alternative_commit": "1602d556e574b9bd60732a2828432d0a3343abd4",
     "baseline_pr": "https://github.com/Cherragon/airbyte-platform/pull/1",
     "baseline_commit_read": "04a5677be14014c0059e0407dece3167750e040c",
     "cdk_pins": {
@@ -89,6 +91,7 @@
       "airbyte-api/manifest-server-api/build.gradle.kts": "v7.28.2",
       "charts/v2/airbyte/values.yaml manifestServer.image.tag": "7.28.2"
     },
+    "cdk_pins_same_at_alternative_commit": true,
     "release_2_6_1_manifest_server": {
       "version": "7.50.1",
       "image_digest": "sha256:b8ed8c7f2839e9b756bd9bd6ada6d3301999e33c25f1851cea26591823b348db",
@@ -193,7 +196,13 @@
       "definitions_removed": 0,
       "definitions_added": 8,
       "newly_required_fields": 0
-    }
+    },
+    "seeded_connectors_by_sdm_major": {
+      "7": 468,
+      "6": 42,
+      "5": 3
+    },
+    "seeded_manifests_reading_undeclared_page_size": 0
   },
   "verification": {
     "date": "2026-12-25",
