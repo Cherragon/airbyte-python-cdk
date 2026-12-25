@@ -7,6 +7,7 @@ import logging
 import ssl
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -30,6 +31,9 @@ from airbyte_cdk.sources.declarative.auth.managed_oauth import (
 from airbyte_cdk.sources.declarative.auth.oauth import (
     DeclarativeOauth2Authenticator,
     DeclarativeSingleUseRefreshTokenOauth2Authenticator,
+)
+from airbyte_cdk.sources.declarative.models import (
+    CustomAuthenticator as CustomAuthenticatorModel,
 )
 from airbyte_cdk.sources.declarative.models import (
     OAuthAuthenticator as OAuthAuthenticatorModel,
@@ -623,6 +627,101 @@ class TestSharing:
         document = attempt_document(service.token_url, client_id=WORKSPACE)
         attempt_file.write_text(json.dumps(document))
         assert [first.get_access_token(), build().get_access_token()] == ["token-1", "token-2"]
+
+
+@dataclass
+class HeaderAuthenticator(DeclarativeOauth2Authenticator):
+    """Sends the token in its own header, like Amazon Seller Partner."""
+
+    def get_auth_header(self):
+        return {"x-access-token": self.get_access_token()}
+
+    def refresh_access_token(self):
+        raise AssertionError("the connector's own token request was used")
+
+
+@dataclass
+class ConfigAuthenticator(DeclarativeSingleUseRefreshTokenOauth2Authenticator):
+    """Never runs its base constructor and reads the token from the config, like Salesloft."""
+
+    config: dict
+
+    def __post_init__(self):
+        self._connector_config = self.config
+        self._access_token_config_path = "access_token"
+        self._token_expiry_date_config_path = "token_expiry_date"
+
+
+def build_custom(authenticator_class, **changes):
+    definition = {
+        "type": "CustomAuthenticator",
+        "class_name": f"{__name__}.{authenticator_class.__name__}",
+        "token_refresh_endpoint": "http://127.0.0.1:1/provider-token",
+        "client_id": "{{ config['client_id'] }}",
+        "client_secret": "{{ config['client_secret'] }}",
+        "refresh_token": "{{ config['refresh_token'] }}",
+        **changes,
+    }
+    definition = {name: value for name, value in definition.items() if value is not ...}
+    return ModelToComponentFactory().create_component(
+        CustomAuthenticatorModel, definition, dict(CONFIG)
+    )
+
+
+class TestCustomAuthenticators:
+    def test_the_connector_class_stays_in_use(self, service, attempt_file):
+        authenticator = build_custom(HeaderAuthenticator)
+        assert isinstance(authenticator, HeaderAuthenticator)
+        assert authenticator.get_auth_header() == {"x-access-token": "token-1"}
+
+    @pytest.mark.parametrize("expiry", ["2020-01-01T00:00:00Z", "2099-01-01T00:00:00Z"])
+    def test_a_token_saved_in_the_config_is_not_used(
+        self, service, attempt_file, monkeypatch, capsys, expiry
+    ):
+        monkeypatch.setitem(CONFIG, "token_expiry_date", expiry)
+        authenticator = build_custom(ConfigAuthenticator)
+        assert authenticator.get_auth_header() == {"Authorization": "Bearer token-1"}
+        assert authenticator.access_token == "token-1"
+        authenticator.refresh_and_set_access_token()
+        assert authenticator.config == CONFIG
+        assert "CONNECTOR_CONFIG" not in capsys.readouterr().out
+
+    def test_shares_the_token_with_standard_logins(self, service, attempt_file):
+        service.answer(token("token-1"), token("token-2"))
+        custom, standard = build_custom(HeaderAuthenticator), build()
+        assert custom.get_access_token() == standard.get_access_token() == "token-1"
+
+        # Amazon Seller Partner marks its token as expired when the API says so.
+        custom.set_token_expiry_date(ab_datetime_now() - timedelta(seconds=1))
+        assert custom.token_has_expired()
+        assert custom.get_access_token() == standard.get_access_token() == "token-2"
+        assert len(service.requests) == 2
+
+    @pytest.mark.parametrize(
+        "changes",
+        [
+            {"refresh_token": ..., "grant_type": "client_credentials"},
+            {
+                "use_profile_assertion": True,
+                "profile_assertion": {
+                    "type": "JwtAuthenticator",
+                    "secret_key": "key",
+                    "algorithm": "HS256",
+                },
+            },
+        ],
+        ids=["client_credentials", "profile_assertion"],
+    )
+    def test_other_logins_are_unchanged(self, attempt_file, changes):
+        assert type(build_custom(HeaderAuthenticator, **changes)) is HeaderAuthenticator
+
+    def test_without_an_attempt_file_nothing_changes(self):
+        assert type(build_custom(HeaderAuthenticator)) is HeaderAuthenticator
+
+    def test_a_bad_attempt_file_never_falls_back(self, attempt_file):
+        attempt_file.write_text("{")
+        with pytest.raises(AirbyteTracedException, match="managed credentials supplied"):
+            build_custom(HeaderAuthenticator)
 
 
 class TestRejectedToken:

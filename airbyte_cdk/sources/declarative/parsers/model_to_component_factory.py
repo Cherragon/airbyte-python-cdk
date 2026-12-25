@@ -67,6 +67,7 @@ from airbyte_cdk.sources.declarative.auth.jwt import JwtAlgorithm
 from airbyte_cdk.sources.declarative.auth.managed_oauth import (
     ManagedCredentials,
     ManagedOauth2Authenticator,
+    use_managed_token,
 )
 from airbyte_cdk.sources.declarative.auth.oauth import (
     DeclarativeSingleUseRefreshTokenOauth2Authenticator,
@@ -733,6 +734,9 @@ from airbyte_cdk.sources.streams.concurrent.state_converters.incrementing_count_
     IncrementingCountStreamStateConverter,
 )
 from airbyte_cdk.sources.streams.http.error_handlers.response_models import ResponseAction
+from airbyte_cdk.sources.streams.http.requests_native_auth.abstract_oauth import (
+    AbstractOauth2Authenticator,
+)
 from airbyte_cdk.sources.types import Config
 from airbyte_cdk.sources.utils.transform import TransformConfig, TypeTransformer
 from airbyte_cdk.utils.traced_exception import AirbyteTracedException
@@ -2017,7 +2021,12 @@ class ModelToComponentFactory:
         if "api_budget" in component_fields and kwargs.get("api_budget") is None:
             kwargs["api_budget"] = self._api_budget
 
-        return custom_component_class(**kwargs)
+        custom_component = custom_component_class(**kwargs)
+        if isinstance(custom_component, AbstractOauth2Authenticator):
+            managed_credentials = ManagedCredentials.for_login(model.dict())
+            if managed_credentials:
+                use_managed_token(custom_component, managed_credentials)
+        return custom_component
 
     @staticmethod
     def _get_class_from_fully_qualified_class_name(
@@ -3391,11 +3400,8 @@ class ModelToComponentFactory:
     def create_oauth_authenticator(
         self, model: OAuthAuthenticatorModel, config: Config, **kwargs: Any
     ) -> DeclarativeOauth2Authenticator | ManagedOauth2Authenticator:
-        managed_credentials = ManagedCredentials.from_environment()
-        uses_refresh_token = (
-            model.refresh_token is not None or model.refresh_token_updater is not None
-        )
-        if managed_credentials and uses_refresh_token and not model.use_profile_assertion:
+        managed_credentials = ManagedCredentials.for_login(model.dict())
+        if managed_credentials:
             return ManagedOauth2Authenticator(managed_credentials)
 
         profile_assertion = (

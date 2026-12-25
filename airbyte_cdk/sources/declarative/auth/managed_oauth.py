@@ -59,6 +59,22 @@ class ManagedCredentials:
     ca_file: Optional[str] = None
 
     @classmethod
+    def for_login(cls, definition: Mapping[str, Any]) -> Optional["ManagedCredentials"]:
+        """The managed credentials to use for a manifest's OAuth login, or None for its own login.
+
+        Only a user's refresh-token login is managed. The secrets of the other logins, such as client
+        credentials and service accounts, are in the connector's config.
+        """
+        credentials = cls.from_environment()
+        uses_refresh_token = (
+            definition.get("refresh_token") is not None
+            or definition.get("refresh_token_updater") is not None
+        )
+        if uses_refresh_token and not definition.get("use_profile_assertion"):
+            return credentials
+        return None
+
+    @classmethod
     def from_environment(cls) -> Optional["ManagedCredentials"]:
         """Read the attempt file, or return None when this job has no managed credential.
 
@@ -416,3 +432,57 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
 
     def get_grant_type(self) -> str:
         return "client_credentials"
+
+
+class _ManagedTokenMixin(AbstractOauth2Authenticator):
+    """Replaces where an OAuth authenticator gets its token, and nothing else it does."""
+
+    _managed: ClassVar[ManagedOauth2Authenticator]
+
+    def get_access_token(self) -> str:
+        return self._managed.get_access_token()
+
+    @property
+    def access_token(self) -> str:
+        return self._managed.get_access_token()
+
+    @access_token.setter
+    def access_token(self, value: str) -> None:
+        self._managed.access_token = value
+
+    def refresh_and_set_access_token(self) -> None:
+        self._managed.refresh_and_set_access_token()
+
+    def refresh_access_token(self) -> Tuple[str, AirbyteDateTime]:
+        return self._managed.refresh_access_token()
+
+    def token_has_expired(self) -> bool:
+        return self._managed.token_has_expired()
+
+    def get_token_expiry_date(self) -> AirbyteDateTime:
+        return self._managed.get_token_expiry_date()
+
+    def set_token_expiry_date(self, value: AirbyteDateTime) -> None:
+        self._managed.set_token_expiry_date(value)
+
+    def get_token_refresh_endpoint(self) -> str:
+        return self._managed.get_token_refresh_endpoint()
+
+
+def use_managed_token(
+    authenticator: AbstractOauth2Authenticator, credentials: ManagedCredentials
+) -> None:
+    """Make a connector's own OAuth authenticator get its token from the account service.
+
+    A connector may subclass an authenticator to send the token in its own way, so its class has to
+    stay in use. The change is made after construction, because constructors write to token fields.
+    """
+    connector_class = type(authenticator)
+    authenticator.__class__ = type(
+        connector_class.__name__,
+        (_ManagedTokenMixin, connector_class),
+        {
+            "__module__": connector_class.__module__,
+            "_managed": ManagedOauth2Authenticator(credentials),
+        },
+    )
