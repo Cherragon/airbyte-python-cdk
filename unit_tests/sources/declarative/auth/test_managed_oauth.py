@@ -531,29 +531,41 @@ class TestErrors:
         assert_failure(authenticator, FailureType.transient_error)
         assert len(clock.waits) > 1
 
-    def test_waiting_streams_share_one_retry_period(self, service, authenticator, clock):
+    @pytest.mark.parametrize("status", [401, 404, 503])
+    def test_streams_share_a_failure(self, service, attempt_file, clock, status):
+        service.answer((status, {}))
+        first, *others = [build() for _ in range(5)]
+        error = assert_failure(first)
+        requested, waited = len(service.requests), list(clock.waits)
+
+        for other in others:
+            repeated = assert_failure(other)
+            assert repeated is not error
+            assert (repeated.message, repeated.internal_message, repeated.failure_type) == (
+                error.message,
+                error.internal_message,
+                error.failure_type,
+            )
+        assert len(service.requests) == requested and clock.waits == waited
+
+    def test_a_job_can_recover_after_an_outage(self, service, authenticator, clock):
         service.answer((503, {}))
         assert_failure(authenticator, FailureType.transient_error)
-        requested = len(service.requests)
-
-        for _ in range(5):
-            assert_failure(authenticator, FailureType.transient_error)
-        assert len(service.requests) >= requested + 5  # Each stream still gets one try.
-        assert sum(clock.waits) <= 300
-
-    def test_a_later_outage_gets_its_own_retry_period(self, service, authenticator, clock):
-        service.answer((503, {}))
-        assert_failure(authenticator, FailureType.transient_error)
-        clock.now += 3600
+        clock.now += 60
         service.answer((503, {}), (503, {}), token())
         assert authenticator.get_access_token() == "token-1"
 
-    def test_success_ends_the_outage(self, service, authenticator, clock):
-        service.answer((503, {}), token("token-1"), (503, {}), token("token-2"))
-        authenticator.get_access_token()
-        clock.now += 299
-        authenticator.refresh_and_set_access_token()
+        authenticator.set_token_expiry_date(ab_datetime_now() - timedelta(seconds=1))
+        service.answer((503, {}), token("token-2"))
         assert authenticator.get_access_token() == "token-2"
+
+    def test_refused_access_is_final(self, service, authenticator, clock):
+        service.answer((401, {}))
+        assert_failure(authenticator, FailureType.config_error)
+        clock.now += 10**6
+        service.answer(token())
+        assert_failure(authenticator, FailureType.config_error)
+        assert len(service.requests) == 1
 
     def test_retry_after_seconds(self, service, authenticator, clock):
         service.answer((429, {}, {"Retry-After": "120"}), token())
@@ -758,8 +770,8 @@ class TestCertificates:
             assert secure_service.service.requests == []
 
 
-def assert_failure(authenticator, failure_type):
+def assert_failure(authenticator, failure_type=None):
     with pytest.raises(AirbyteTracedException) as error:
         authenticator.get_access_token()
-    assert error.value.failure_type == failure_type
+    assert failure_type in (None, error.value.failure_type)
     return error.value

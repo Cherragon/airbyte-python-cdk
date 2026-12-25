@@ -6,6 +6,7 @@
 
 import json
 import logging
+import math
 import os
 import random
 import re
@@ -39,6 +40,7 @@ _DEFAULT_TOKEN_LIFETIME = timedelta(hours=1)
 _REQUEST_TIMEOUT_SECONDS = (10, 30)
 _RETRY_BUDGET_SECONDS = 300.0
 _MAX_BACKOFF_SECONDS = 30.0
+_FAILURE_REUSE_SECONDS = 60.0
 _ACCESS_ENDED_STATUS_CODES = frozenset({400, 401, 403})
 _KNOWN_ERROR_CODES = frozenset(
     {"invalid_request", "invalid_client", "access_denied", "temporarily_unavailable"}
@@ -176,7 +178,8 @@ class _TokenState:
     expiry_date: AirbyteDateTime = field(
         default_factory=lambda: AirbyteDateTime.from_datetime(datetime.min)
     )
-    failing_since: Optional[float] = None
+    failure: Optional[AirbyteTracedException] = None
+    failure_reused_until: float = 0.0
 
 
 class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthenticator):
@@ -190,7 +193,7 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
     """
 
     # Every stream builds its own authenticator, but they all act for the same attempt. Sharing the
-    # state avoids one call to the account service per stream.
+    # state avoids one call to the account service per stream, for a token and for a failure.
     _states: ClassVar[Dict[ManagedCredentials, _TokenState]] = {}
     _states_lock: ClassVar[threading.Lock] = threading.Lock()
 
@@ -201,37 +204,51 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
             self._state = self._states.setdefault(credentials, _TokenState())
 
     def refresh_access_token(self) -> Tuple[str, AirbyteDateTime]:
-        """Ask the account service for a token, retrying while it is unavailable.
+        """Ask the account service for a token. The caller holds the refresh lock.
 
-        The caller holds the refresh lock, so the time allowed for retries is counted from the first
-        failure rather than from this call. Otherwise each waiting stream would add five minutes.
+        A failure is reused, because the CDK goes on to every remaining request of the job. Each one
+        would otherwise ask again, and wait through its own retries while the service is down. Refused
+        access is final for the job. Other failures are reused for a short time.
         """
+        state = self._state
+        if state.failure and time.monotonic() < state.failure_reused_until:
+            raise AirbyteTracedException(
+                message=state.failure.message,
+                internal_message=state.failure.internal_message,
+                failure_type=state.failure.failure_type,
+            )
+        try:
+            token, lifetime = self._request_token_with_retries()
+        except AirbyteTracedException as failure:
+            refused = failure.failure_type == FailureType.config_error
+            state.failure = failure
+            state.failure_reused_until = (
+                math.inf if refused else time.monotonic() + _FAILURE_REUSE_SECONDS
+            )
+            raise
+        state.failure = None
+        return token, ab_datetime_now() + lifetime
+
+    def _request_token_with_retries(self) -> Tuple[str, timedelta]:
+        deadline = time.monotonic() + _RETRY_BUDGET_SECONDS
         tries = 0
         while True:
             try:
-                token, lifetime = self._request_token()
+                return self._request_token()
             except _RetryableTokenError as error:
-                now = time.monotonic()
-                failing_since = self._state.failing_since
-                if failing_since is None or now - failing_since > 2 * _RETRY_BUDGET_SECONDS:
-                    # The first failure, or one that is too late to belong to the last outage.
-                    failing_since = self._state.failing_since = now
                 backoff = min(2.0**tries, _MAX_BACKOFF_SECONDS) * random.uniform(0.5, 1.0)
                 wait = max(backoff, error.retry_after)
-                if now + wait > failing_since + _RETRY_BUDGET_SECONDS:
+                if time.monotonic() + wait > deadline:
                     raise AirbyteTracedException(
                         message="The account service is temporarily unavailable, so this job could not get access to the connected account. Try again later.",
                         internal_message=f"Managed access token request failed after retries: {error}",
                         failure_type=FailureType.transient_error,
                     ) from error
-                tries += 1
                 logger.info(
                     f"Managed access token request failed ({error}). Retrying in {wait:.1f} seconds."
                 )
-                time.sleep(wait)
-            else:
-                self._state.failing_since = None
-                return token, ab_datetime_now() + lifetime
+            tries += 1
+            time.sleep(wait)
 
     def _request_token(self) -> Tuple[str, timedelta]:
         credentials = self._credentials
