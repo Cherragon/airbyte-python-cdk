@@ -1,0 +1,233 @@
+{
+  "task": "ABF-00-C",
+  "plan": "ABF-PLAN-01 revision 0.6 section 2.1",
+  "status": "proposed; pending joint ABF-00 review",
+  "repository": "Cherragon/airbyte-python-cdk",
+  "upstream": "airbytehq/airbyte-python-cdk",
+  "branch": "feat/abf-standalone-foundation",
+  "base_commit": "e47853c69dda434e0e0e398dd79705aed3b4cbd4",
+  "fork_divergence_at_base": {
+    "ahead": 0,
+    "behind": 0,
+    "checked_on": "2026-12-25"
+  },
+  "candidates": [
+    {
+      "role": "proposed",
+      "version": "7.53.0",
+      "tag": "v7.53.0",
+      "commit": "e47853c69dda434e0e0e398dd79705aed3b4cbd4",
+      "released_at": "2026-12-17T19:23:16Z",
+      "python": ">=3.11,<3.15",
+      "pypi": {
+        "wheel_sha256": "e18e3baec7aeee0c80a85cbd1ea2cec8e57d5538eb3e0fa1e160d3e2bca4d017",
+        "sdist_sha256": "4a11305947f93cb08b7c8b44f8e459ae292e81f1057d9914a973a2f4e984745a"
+      },
+      "file_sha256": {
+        "poetry.lock": "6c2913090426d1fcb54748cf75cc0072cdb2379e2ae82a81685f8eedbfdb83ef",
+        "airbyte_cdk/sources/declarative/declarative_component_schema.yaml": "5684585c3fe33db7fdbe7c032b7591c4867d61d2d9978c325d36f00ff7a66af3",
+        "airbyte_cdk/manifest_server/openapi.yaml": "697ecbc963c05fa8c4f30023f4f969bd4d2e4d5053fd1bcca74e83200a335aaf"
+      },
+      "upstream_images": {
+        "airbyte/source-declarative-manifest": "sha256:822aa650fe143876f56bf4f5ad3d93526b9fe89c1016b3e3444f7951111f5e99",
+        "airbyte/manifest-server": "sha256:592e25175ecf4336860e3ee27e8f0d87f58a37dcac4de790a66240911cfd3d83"
+      },
+      "sdm_base_image": "docker.io/airbyte/python-connector-base:4.1.1@sha256:a268b44c733ae699a60f5fbc06a324945dba98945c6e2ab7f8609f2f895b0d28"
+    },
+    {
+      "role": "fallback",
+      "version": "7.50.4",
+      "tag": "v7.50.4",
+      "commit": "0cda4f1454e83d11abb563013688aa523b7b7922",
+      "released_at": "2026-12-08T22:01:12Z",
+      "python": ">=3.11,<3.15",
+      "pypi": {
+        "wheel_sha256": "5a7c3698b6c19079a12e8669954400629ba07d005267f883ebc5b913f24ca002",
+        "sdist_sha256": "7a6227b114c1f8ed3694ece6b200889f27ef9d62f51b71f5c6970f95e5a147e5"
+      },
+      "file_sha256": {
+        "poetry.lock": "e29691994a9a0cd07faf2c08786e71f97d0ab7b19bf5f6d7ddc60a69bd36bf1b",
+        "airbyte_cdk/sources/declarative/declarative_component_schema.yaml": "cc4c2a9b4e5259c5110ef69f3a4069854bb50e9def80190f7bc54ee50e611875",
+        "airbyte_cdk/manifest_server/openapi.yaml": "697ecbc963c05fa8c4f30023f4f969bd4d2e4d5053fd1bcca74e83200a335aaf"
+      },
+      "upstream_images": {
+        "airbyte/source-declarative-manifest": "sha256:930fbcd5580bc48388c048922a66dfd5c7170f4ee4ca5c01a99506d17652737e",
+        "airbyte/manifest-server": "sha256:e8aabcb1ba704bddb07506f0e2b244d47c536a6a43ffd9f05bda7ec3ab2d1ea1"
+      },
+      "sdm_base_image": "docker.io/airbyte/python-connector-base:4.1.1@sha256:a268b44c733ae699a60f5fbc06a324945dba98945c6e2ab7f8609f2f895b0d28"
+    },
+    {
+      "role": "current platform source pin",
+      "version": "7.28.2",
+      "tag": "v7.28.2",
+      "commit": "9cc7b80fe43dead1d3159261405642eeb58a8ec0",
+      "released_at": "2026-08-21T20:02:29Z",
+      "python": ">=3.10,<3.14",
+      "pypi": {
+        "wheel_sha256": "7020ba42134e070f1e3f7588cef73d3aa6dd817ca591ed2ed7caba6e509e503b",
+        "sdist_sha256": "cb09c041a700d53a2aff4819489df9b91ee06ea771f1bb4773dfcf43c16cde07"
+      },
+      "file_sha256": {
+        "poetry.lock": "59c9f79345afe37575310bc0022c03dcc14b7afc4014d5f91e191f22b65fcdf1",
+        "airbyte_cdk/sources/declarative/declarative_component_schema.yaml": "0d16a520e7691ce2c3ab2875e149faef0b8df25990ebecae93518282deb00f57",
+        "airbyte_cdk/manifest_server/openapi.yaml": "4f1f30652566c7c60f986b6e9bc0676578f63518fba4243190f2a73fc7dd9df9"
+      },
+      "upstream_images": {
+        "airbyte/source-declarative-manifest": "sha256:f30cf2745046c06dd1e903742d835d13faea085354690679d06cab083d5a63c7",
+        "airbyte/manifest-server": "sha256:deec511b51c35f8bb304223b42f46b9cff67bd3b19f11e2f0e298f8dfaa0cd3a"
+      },
+      "sdm_base_image": "docker.io/airbyte/python-connector-base:4.1.0@sha256:1d1aa21d34e851df4e8a87b391c27724c06e2597608e7161f4d167be853bd7b6"
+    }
+  ],
+  "platform": {
+    "repository": "Cherragon/airbyte-platform",
+    "commit": "63d665f6442d2b821fe3ed2a33b209c1b4132da3",
+    "commit_status": "provisional; pending joint ABF-00 review",
+    "alternative_commit": "1602d556e574b9bd60732a2828432d0a3343abd4",
+    "baseline_pr": "https://github.com/Cherragon/airbyte-platform/pull/1",
+    "baseline_commit_read": "04a5677be14014c0059e0407dece3167750e040c",
+    "cdk_pins": {
+      "airbyte-connector-builder-resources/CDK_VERSION": "7.28.2",
+      "airbyte-api/manifest-server-api/build.gradle.kts": "v7.28.2",
+      "charts/v2/airbyte/values.yaml manifestServer.image.tag": "7.28.2"
+    },
+    "cdk_pins_same_at_alternative_commit": true,
+    "release_2_6_1_manifest_server": {
+      "version": "7.50.1",
+      "image_digest": "sha256:b8ed8c7f2839e9b756bd9bd6ada6d3301999e33c25f1851cea26591823b348db",
+      "source_commit": "9b547097da5e8c1eb3fefee4aceafa98cd7f2d39",
+      "evidence": "git blob hashes of airbyte_cdk/, poetry.lock and pyproject.toml match with 0 differences"
+    }
+  },
+  "toolchain": {
+    "poetry": {
+      "lockfile_writer": "2.5.1",
+      "ci": "2.5.1",
+      "manifest_server_image": "2.0.1",
+      "sdm_base_image": "1.8.4"
+    },
+    "build_frontend": "uv build",
+    "uv": {
+      "publish_workflow": "0.13.6",
+      "used_here": "0.12.23"
+    },
+    "build_requires": [
+      "poetry-core>=1.0.0,<2.0",
+      "poetry-dynamic-versioning>=1.0.0,<2.0.0"
+    ],
+    "schema_codegen": {
+      "datamodel_code_generator": "0.26.3",
+      "image": "python:3.11",
+      "dagger-io": "0.19.0"
+    },
+    "ci_python_matrix": ["3.11", "3.12", "3.13", "3.14"]
+  },
+  "external_inputs": {
+    "package_indexes": ["https://pypi.org"],
+    "private_indexes": [],
+    "base_images": {
+      "source-declarative-manifest": "docker.io/airbyte/python-connector-base:4.1.1@sha256:a268b44c733ae699a60f5fbc06a324945dba98945c6e2ab7f8609f2f895b0d28",
+      "manifest-server": "python:3.13.9-slim-bookworm@sha256:4c9fe962f6ce46ecf3633a7e9d0a9fb7f5622121ee00d628eff206da024147c9"
+    },
+    "unpinned": [
+      "apt package git in the manifest-server image",
+      "schema codegen image python:3.11 (tag only)",
+      "wheel build requirements (ranges only)"
+    ],
+    "private_artifacts_required_to_build": []
+  },
+  "artifacts": {
+    "airbyte-cdk": {
+      "formats": ["wheel", "sdist"],
+      "wheel_reproducible": true,
+      "sdist_reproducible": false
+    },
+    "source-declarative-manifest": {
+      "dockerfile": "Dockerfile",
+      "context": ".",
+      "needs": ["dist/*.whl"],
+      "platforms": ["linux/amd64", "linux/arm64"],
+      "user": "1000:1000"
+    },
+    "manifest-server": {
+      "dockerfile": "airbyte_cdk/manifest_server/Dockerfile",
+      "context": ".",
+      "needs": [],
+      "platforms": ["linux/amd64", "linux/arm64"],
+      "port": 8080,
+      "user": "1000:1000",
+      "known_defects": [
+        "reports package version 0.0.0",
+        "ships the dev dependency group"
+      ]
+    }
+  },
+  "platform_requirements": {
+    "image_version_pattern": "^\\d+\\.\\d+\\.\\d+$",
+    "manifest_server_env": {
+      "AB_JWT_SIGNATURE_SECRET": "required, same value as the platform",
+      "AB_MANIFEST_SERVER_JWT_REQUIRE_AUDIENCE": "leave unset"
+    },
+    "injected_config_keys": [
+      "__injected_declarative_manifest",
+      "__injected_components_py",
+      "__injected_components_py_checksums"
+    ]
+  },
+  "compatibility": {
+    "seeded_manifest_only_connectors": 513,
+    "invalid_against_schema": {
+      "7.28.2": [
+        "aircall",
+        "amplitude",
+        "ashby",
+        "braze",
+        "github",
+        "gmail",
+        "paypal-transaction",
+        "tiktok-marketing",
+        "twilio",
+        "zendesk-chat"
+      ],
+      "7.50.4": ["braze"],
+      "7.53.0": ["braze"]
+    },
+    "schema_7_28_2_to_7_53_0": {
+      "definitions_removed": 0,
+      "definitions_added": 8,
+      "newly_required_fields": 0
+    },
+    "seeded_connectors_by_sdm_major": {
+      "7": 468,
+      "6": 42,
+      "5": 3
+    },
+    "seeded_manifests_reading_undeclared_page_size": 0
+  },
+  "verification": {
+    "date": "2026-12-25",
+    "host": "macOS arm64, Python 3.13.6; linux/arm64 containers",
+    "unit_tests_7_53_0": {
+      "tests": 7148,
+      "passed": 7105,
+      "failed": 1,
+      "skipped": 42,
+      "note": "test_print_buffer failed under parallel load and passed 3 of 3 alone"
+    },
+    "passed": [
+      "wheel byte-identical to PyPI (all three)",
+      "connector operations on wheel and image (all three)",
+      "manifest server contract (7.50.4, 7.53.0)",
+      "OpenAPI regeneration has no diff (7.28.2, 7.53.0)",
+      "ruff check, ruff format, mypy --python-version 3.11 (7.53.0)"
+    ],
+    "not_verified": [
+      "linux/amd64 images",
+      "platform compiled against the 7.53.0 client",
+      "end-to-end platform run",
+      "complete unit suites for 7.28.2 and 7.50.4",
+      "connector CI that needs Airbyte's Google Cloud secrets"
+    ]
+  },
+  "blockers": ["B1", "B2", "B3", "B4", "B5", "B6", "B7", "B8", "B9"]
+}
