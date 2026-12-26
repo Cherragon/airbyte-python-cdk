@@ -40,7 +40,6 @@ MANAGED_CREDENTIALS_FILE_ENV = "AIRBYTE_MANAGED_CREDENTIALS_FILE"
 
 _SUPPORTED_VERSION = 1
 _CLIENT_SECRET_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
-_DEFAULT_TOKEN_LIFETIME = timedelta(hours=1)
 _REQUEST_TIMEOUT_SECONDS = (10, 30)
 _RETRY_BUDGET_SECONDS = 300.0
 _MAX_BACKOFF_SECONDS = 30.0
@@ -219,6 +218,8 @@ class _TokenState:
     """The current token for one attempt, shared by every authenticator in the process."""
 
     access_token: Optional[str] = None
+    rejected_token: Optional[str] = field(default=None, repr=False)
+    lock: Any = field(default_factory=threading.RLock, repr=False)
     expiry_date: AirbyteDateTime = field(
         default_factory=lambda: AirbyteDateTime.from_datetime(datetime.min)
     )
@@ -246,13 +247,25 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
         self._credentials = credentials
         with self._states_lock:
             self._state = self._states.setdefault(credentials, _TokenState())
+        # A slow authority call for one account must not serialize unrelated accounts or
+        # ordinary OAuth authenticators. Streams sharing this scope share this lock.
+        self._token_refresh_lock = self._state.lock
 
     def get_access_token(self) -> str:
-        self._ensure_access_has_not_ended()
-        return super().get_access_token()
+        with self._token_refresh_lock:
+            self._ensure_access_has_not_ended()
+            token = super().get_access_token()
+            self._ensure_access_has_not_ended()
+            return token
+
+    def token_has_expired(self) -> bool:
+        return ab_datetime_now() >= self.get_token_expiry_date()
+
+    def _remaining_access_seconds(self) -> float:
+        return (self._credentials.expires_at - ab_datetime_now()).total_seconds()
 
     def _ensure_access_has_not_ended(self) -> None:
-        if ab_datetime_now() >= self._credentials.expires_at:
+        if self._remaining_access_seconds() <= 0:
             # Not a config error, because running the job again gives it new access.
             raise AirbyteTracedException(
                 message="This job's access to the connected account has ended. Run the job again.",
@@ -271,21 +284,12 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
                 rejected in str(value) for value in request.headers.values()
             ):
                 return  # Another stream replaced it while this request was under way.
-            for wait in (*_REJECTED_TOKEN_WAITS_SECONDS, None):
-                token, expiry_date = self.refresh_access_token()
-                self.access_token = token
-                self.set_token_expiry_date(expiry_date)
-                if token != rejected:
-                    return
-                if wait is not None:
-                    time.sleep(wait)
-            failure = AirbyteTracedException(
-                message="The connected account's access token was rejected and no newer one is available yet. Try again later.",
-                internal_message="The account service kept returning the access token that the API rejected.",
-                failure_type=FailureType.transient_error,
-            )
-            self._reuse_failure(failure)
-            raise failure
+            # Invalidate before contacting the authority. Never publish a token that the API
+            # already rejected, even when the authority is unavailable or still returns it.
+            self._state.rejected_token = rejected
+            self._state.access_token = None
+            self._state.expiry_date = ab_datetime_now()
+            self.refresh_and_set_access_token()
 
     def _reuse_failure(self, failure: AirbyteTracedException) -> None:
         refused = failure.failure_type == FailureType.config_error
@@ -310,23 +314,64 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
                 failure_type=state.failure.failure_type,
             )
         try:
-            token, lifetime = self._request_token_with_retries()
+            deadline = time.monotonic() + _RETRY_BUDGET_SECONDS
+            for wait in (*_REJECTED_TOKEN_WAITS_SECONDS, None):
+                token, expires_at = self._request_token_with_retries(deadline)
+                self._ensure_access_has_not_ended()
+                if token != state.rejected_token:
+                    state.rejected_token = None
+                    break
+                if wait is None:
+                    raise AirbyteTracedException(
+                        message="The connected account's access token was rejected and no newer one is available yet. Try again later.",
+                        internal_message="The account service kept returning the access token that the API rejected.",
+                        failure_type=FailureType.transient_error,
+                    )
+                if time.monotonic() + wait >= deadline:
+                    raise AirbyteTracedException(
+                        message="The account service retry deadline has ended. Try again later.",
+                        failure_type=FailureType.transient_error,
+                    )
+                self._wait_within_access(wait)
         except AirbyteTracedException as failure:
             self._reuse_failure(failure)
             raise
         state.failure = None
-        return token, ab_datetime_now() + lifetime
+        return token, expires_at
 
-    def _request_token_with_retries(self) -> Tuple[str, timedelta]:
-        deadline = time.monotonic() + _RETRY_BUDGET_SECONDS
+    def _wait_within_access(self, wait: float) -> None:
+        self._ensure_access_has_not_ended()
+        if wait >= self._remaining_access_seconds():
+            raise AirbyteTracedException(
+                message="This job's access to the connected account will end before the next retry. Run the job again.",
+                internal_message="Managed credential retry would exceed the operation lease.",
+                failure_type=FailureType.transient_error,
+            )
+        time.sleep(wait)
+
+    def _request_token_with_retries(self, deadline: float) -> Tuple[str, AirbyteDateTime]:
         tries = 0
         while True:
+            self._ensure_access_has_not_ended()
+            remaining = min(deadline - time.monotonic(), self._remaining_access_seconds())
+            if remaining <= 0:
+                raise AirbyteTracedException(
+                    message="The account service retry deadline has ended. Try again later.",
+                    failure_type=FailureType.transient_error,
+                )
             try:
-                return self._request_token()
+                token, expires_at = self._request_token(remaining)
+                self._ensure_access_has_not_ended()
+                if time.monotonic() >= deadline:
+                    raise AirbyteTracedException(
+                        message="The account service retry deadline has ended. Try again later.",
+                        failure_type=FailureType.transient_error,
+                    )
+                return token, expires_at
             except _RetryableTokenError as error:
                 backoff = min(2.0**tries, _MAX_BACKOFF_SECONDS) * random.uniform(0.5, 1.0)
                 wait = max(backoff, error.retry_after)
-                if time.monotonic() + wait > deadline:
+                if time.monotonic() + wait >= deadline:
                     raise AirbyteTracedException(
                         message="The account service is temporarily unavailable, so this job could not get access to the connected account. Try again later.",
                         internal_message=f"Managed access token request failed after retries: {error}",
@@ -336,11 +381,18 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
                     f"Managed access token request failed ({error}). Retrying in {wait:.1f} seconds."
                 )
             tries += 1
-            time.sleep(wait)
+            self._wait_within_access(wait)
 
-    def _request_token(self) -> Tuple[str, timedelta]:
+    def _request_token(self, remaining: float) -> Tuple[str, AirbyteDateTime]:
         self._ensure_access_has_not_ended()
         credentials = self._credentials
+        started_at = ab_datetime_now()
+        # Requests' connect/read timeouts are separate socket limits. Split the remaining
+        # budget, and reject a response that arrives after the absolute deadline regardless.
+        timeout = (
+            min(_REQUEST_TIMEOUT_SECONDS[0], remaining / 2),
+            min(_REQUEST_TIMEOUT_SECONDS[1], remaining / 2),
+        )
         # The entrypoint replaces the list of secrets after the authenticators are built, so secrets
         # are registered when they are used and not when they are loaded.
         add_to_secrets(credentials.client_secret)
@@ -352,7 +404,7 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
                 # An explicit `auth` stops `requests` from adding a login found in a .netrc file.
                 auth=lambda request: request,
                 allow_redirects=False,
-                timeout=_REQUEST_TIMEOUT_SECONDS,
+                timeout=timeout,
                 verify=credentials.ca_file or True,
             )
         except (
@@ -360,10 +412,15 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
             requests.exceptions.Timeout,
             requests.exceptions.ChunkedEncodingError,
         ) as e:
-            raise _RetryableTokenError(f"network error: {type(e).__name__}: {e}") from None
+            raise _RetryableTokenError(f"network error: {type(e).__name__}") from None
 
+        self._ensure_access_has_not_ended()
         if response.status_code == 200:
-            return self._parse_token(response)
+            token, lifetime = self._parse_token(response)
+            expires_at = min(started_at + lifetime, credentials.expires_at)
+            if expires_at <= ab_datetime_now():
+                raise _RetryableTokenError("The issued token expired before it was received")
+            return token, expires_at
 
         status, code = response.status_code, self._error_code(response)
         reason = f"HTTP {status}, {code}"
@@ -394,8 +451,6 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
         if str(body.get("token_type")).lower() != "bearer":
             raise cls._unexpected_response("HTTP 200 with a token type other than Bearer")
         expires_in = body.get("expires_in")
-        if expires_in is None:
-            return token, _DEFAULT_TOKEN_LIFETIME
         if type(expires_in) is not int or expires_in <= 0:
             raise cls._unexpected_response("HTTP 200 with an invalid 'expires_in'")
         return token, timedelta(seconds=min(expires_in, timedelta(days=365).total_seconds()))

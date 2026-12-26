@@ -579,17 +579,13 @@ class TestTokenLifetime:
         assert authenticator.get_access_token() == "token-2"
         assert len(service.requests) == 2
 
-    @pytest.mark.parametrize(
-        "changes, seconds",
-        [({"expires_in": 90}, 90), ({"expires_in": None}, 3600)],
-    )
-    def test_lifetime(self, service, authenticator, changes, seconds):
-        service.answer(token(**changes))
-        self.assert_lifetime(authenticator, seconds)
+    def test_lifetime(self, service, authenticator):
+        service.answer(token(expires_in=90))
+        self.assert_lifetime(authenticator, 90)
 
-    def test_a_missing_lifetime_means_one_hour(self, service, authenticator):
+    def test_a_missing_lifetime_is_refused(self, service, authenticator):
         service.answer((200, {"access_token": "token-1", "token_type": "Bearer"}))
-        self.assert_lifetime(authenticator, 3600)
+        assert_failure(authenticator, FailureType.system_error)
 
     def test_a_huge_lifetime_is_limited(self, service, authenticator):
         service.answer(token(expires_in=10**30))
@@ -612,6 +608,7 @@ class TestTokenLifetime:
             token(value=5),
             token(token_type="mac"),
             token(token_type=None),
+            token(expires_in=None),
             token(expires_in=0),
             token(expires_in=-1),
             token(expires_in="60"),
@@ -665,8 +662,23 @@ class TestAccessDeadline:
                 "time",
                 SimpleNamespace(sleep=lambda s: frozen.tick(s), monotonic=lambda: 0.0),
             )
+            error = assert_failure(authenticator, FailureType.transient_error)
+            assert "connected account" in error.message
+        assert 1 <= len(service.requests) < 5
+
+    def test_late_success_is_not_returned_or_cached(self, service, authenticator, monkeypatch):
+        post = requests.post
+        with freeze_time("2029-12-31T23:59:59Z") as frozen:
+            def delayed_post(*args, **kwargs):
+                assert sum(kwargs["timeout"]) <= 1
+                response = post(*args, **kwargs)
+                frozen.tick(2)
+                return response
+
+            monkeypatch.setattr(requests, "post", delayed_post)
             self.assert_ended(authenticator)
-        assert 1 < len(service.requests) < 5
+            assert authenticator._state.access_token is None
+        assert len(service.requests) == 1
 
     def test_it_comes_before_an_earlier_failure(self, service, authenticator, clock):
         service.answer((401, {"error": "invalid_client"}))
@@ -1025,12 +1037,14 @@ class TestRejectedToken:
         assert service.api_requests == ["Bearer token-1"]
         requested = len(service.requests)
         assert 2 < requested < 10 and 0 < sum(clock.waits) <= 30
+        assert first._state.access_token is None
 
         # The other streams do not wait for the same answer again.
         with pytest.raises(AirbyteTracedException) as error:
             self.send(service, second)
         assert error.value.failure_type == FailureType.transient_error
         assert len(service.requests) == requested
+        assert service.api_requests == ["Bearer token-1"]
 
     def test_streams_replace_a_rejected_token_once(self, service, attempt_file, clock):
         service.answer(token("token-1"), token("token-2"), token("token-3"))
