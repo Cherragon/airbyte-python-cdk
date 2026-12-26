@@ -80,6 +80,7 @@ from airbyte_cdk.sources.streams.http.request_window_split_exception import (
 # authenticator there needing `HttpClient` (as the declarative one does) stays safe.
 from airbyte_cdk.sources.streams.http.requests_native_auth.protocols import (
     ResponseAwareAuthenticator,
+    TokenReplacingAuthenticator,
     TokenRotatingAuthenticator,
 )
 from airbyte_cdk.sources.streams.http.tcp_keepalive import TcpKeepaliveHTTPAdapter
@@ -666,6 +667,25 @@ class HttpClient:
         current = self._session.auth.get_auth_header().get("Authorization")  # type: ignore[union-attr]
         return current is not None and current != sent
 
+    def _can_replace_rejected_token(
+        self,
+        request: requests.PreparedRequest,
+        response: Optional[requests.Response],
+        error_resolution: ErrorResolution,
+    ) -> bool:
+        """Whether a failure is a request's first 401 and the authenticator can get another token.
+
+        Opted into by implementing `TokenReplacingAuthenticator`.
+        """
+        return (
+            error_resolution.response_action == ResponseAction.FAIL
+            and response is not None
+            and response.status_code == requests.codes.unauthorized
+            and request not in self._token_refresh_outcomes
+            and self._max_retries > 0
+            and isinstance(getattr(self._session, "auth", None), TokenReplacingAuthenticator)
+        )
+
     @staticmethod
     def _is_token_endpoint_rejection(error: requests.exceptions.RequestException) -> bool:
         """Whether the token endpoint answered with a 4xx other than 429, i.e. it rejected the credentials rather than failing transiently."""
@@ -684,6 +704,12 @@ class HttpClient:
         error_resolution: ErrorResolution,
         exit_on_rate_limit: Optional[bool] = False,
     ) -> None:
+        if self._can_replace_rejected_token(request, response, error_resolution):
+            error_resolution = ErrorResolution(
+                ResponseAction.REFRESH_TOKEN_THEN_RETRY,
+                FailureType.transient_error,
+                error_resolution.error_message,
+            )
         handler_message = bounded_text(
             str(error_resolution.error_message or ""), HANDLER_MESSAGE_MAX_CHARS
         )
@@ -764,7 +790,9 @@ class HttpClient:
             ):
                 self._token_refresh_outcomes[request] = False
                 try:
-                    if self._auth_header_changed_since(request):
+                    if isinstance(self._session.auth, TokenReplacingAuthenticator):
+                        self._session.auth.replace_rejected_token(request)
+                    elif self._auth_header_changed_since(request):
                         self._logger.info(
                             "OAuth token was already replaced since this request was sent; retrying with the current token without refreshing again."
                         )
@@ -775,7 +803,10 @@ class HttpClient:
                         )
                     self._token_refresh_outcomes[request] = True
                 except AirbyteTracedException as refresh_error:
-                    if refresh_error.failure_type == FailureType.config_error:
+                    # Without another token, a retry would only send the rejected one again.
+                    if refresh_error.failure_type == FailureType.config_error or isinstance(
+                        self._session.auth, TokenReplacingAuthenticator
+                    ):
                         self._evict_key(request)
                         raise
                     self._logger.warning(

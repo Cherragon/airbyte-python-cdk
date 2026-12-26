@@ -2023,7 +2023,7 @@ class ModelToComponentFactory:
 
         custom_component = custom_component_class(**kwargs)
         if isinstance(custom_component, AbstractOauth2Authenticator):
-            managed_credentials = ManagedCredentials.for_login(model.dict())
+            managed_credentials = ManagedCredentials.for_login(model.dict(), config)
             if managed_credentials:
                 use_managed_token(custom_component, managed_credentials)
         return custom_component
@@ -3400,7 +3400,7 @@ class ModelToComponentFactory:
     def create_oauth_authenticator(
         self, model: OAuthAuthenticatorModel, config: Config, **kwargs: Any
     ) -> DeclarativeOauth2Authenticator | ManagedOauth2Authenticator:
-        managed_credentials = ManagedCredentials.for_login(model.dict())
+        managed_credentials = ManagedCredentials.for_login(model.dict(), config)
         if managed_credentials:
             return ManagedOauth2Authenticator(managed_credentials)
 

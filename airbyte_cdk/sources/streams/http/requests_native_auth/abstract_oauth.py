@@ -559,12 +559,14 @@ class AbstractOauth2Authenticator(AuthBase):
             ) from e
 
     @staticmethod
-    def _reject_managed_credential_placeholder(
-        *request_parts: Optional[Mapping[str, Any]],
-    ) -> None:
-        """Fail before the request is sent when it carries a managed account's placeholder."""
+    def _reject_managed_credential_placeholder(*request_parts: Any) -> None:
+        """Fail before the request is sent when it carries a managed account's placeholder.
+
+        Connectors may override the methods that build the request, and return text or bytes.
+        """
         for part in request_parts:
-            if any(MANAGED_CREDENTIAL_PLACEHOLDER in str(value) for value in (part or {}).values()):
+            values = part.values() if isinstance(part, Mapping) else (part,)
+            if any(MANAGED_CREDENTIAL_PLACEHOLDER in str(value) for value in values):
                 raise ManagedCredentialUnavailableError(
                     message="This connection uses a managed account, but this job was not given access to it. Run the job again, or reconnect the account.",
                     internal_message="An OAuth refresh request contained the managed credential placeholder. The provider was not contacted.",

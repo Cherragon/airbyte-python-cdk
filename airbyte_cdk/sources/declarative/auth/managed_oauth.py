@@ -19,13 +19,17 @@ from typing import Any, ClassVar, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 from uuid import UUID
 
+import dpath
 import requests
 
 from airbyte_cdk.models import FailureType
 from airbyte_cdk.sources.declarative.auth.declarative_authenticator import DeclarativeAuthenticator
+from airbyte_cdk.sources.declarative.interpolation.interpolated_string import InterpolatedString
 from airbyte_cdk.sources.streams.http.requests_native_auth.abstract_oauth import (
+    MANAGED_CREDENTIAL_PLACEHOLDER,
     AbstractOauth2Authenticator,
 )
+from airbyte_cdk.sources.types import Config
 from airbyte_cdk.utils.airbyte_secrets_utils import add_to_secrets
 from airbyte_cdk.utils.datetime_helpers import AirbyteDateTime, ab_datetime_now
 from airbyte_cdk.utils.traced_exception import AirbyteTracedException
@@ -41,7 +45,10 @@ _REQUEST_TIMEOUT_SECONDS = (10, 30)
 _RETRY_BUDGET_SECONDS = 300.0
 _MAX_BACKOFF_SECONDS = 30.0
 _FAILURE_REUSE_SECONDS = 60.0
-_ACCESS_ENDED_STATUS_CODES = frozenset({400, 401, 403})
+# How long to wait for a newer token each time the service returns the one the API rejected.
+_REJECTED_TOKEN_WAITS_SECONDS = (1.0, 2.0, 4.0)
+_REFUSAL_STATUS_CODES = frozenset({400, 401, 403})
+_REFUSAL_ERROR_CODES = frozenset({"invalid_client", "access_denied"})
 _KNOWN_ERROR_CODES = frozenset(
     {"invalid_request", "invalid_client", "access_denied", "temporarily_unavailable"}
 )
@@ -56,21 +63,21 @@ class ManagedCredentials:
     workspace_id: str
     client_id: str
     client_secret: str = field(repr=False)
+    expires_at: AirbyteDateTime
     ca_file: Optional[str] = None
 
     @classmethod
-    def for_login(cls, definition: Mapping[str, Any]) -> Optional["ManagedCredentials"]:
+    def for_login(
+        cls, definition: Mapping[str, Any], config: Config
+    ) -> Optional["ManagedCredentials"]:
         """The managed credentials to use for a manifest's OAuth login, or None for its own login.
 
-        Only a user's refresh-token login is managed. The secrets of the other logins, such as client
-        credentials and service accounts, are in the connector's config.
+        Only a user's refresh-token login is managed, and only when the platform saved its placeholder
+        in place of one of the login's secrets. The secrets of any other login are in the config, also
+        when a managed login is in the same manifest.
         """
         credentials = cls.from_environment()
-        uses_refresh_token = (
-            definition.get("refresh_token") is not None
-            or definition.get("refresh_token_updater") is not None
-        )
-        if uses_refresh_token and not definition.get("use_profile_assertion"):
+        if credentials and _has_managed_secret(definition, config):
             return credentials
         return None
 
@@ -113,7 +120,6 @@ class ManagedCredentials:
         client_secret = _required_string(oauth, "client_secret")
         if not _CLIENT_SECRET_PATTERN.fullmatch(client_secret):
             raise _invalid_file("'client_secret' has the wrong format")
-        _validate_expiry(_required_string(oauth, "expires_at"))
 
         ca_file = oauth.get("ca_file")
         if ca_file is not None and not (isinstance(ca_file, str) and os.path.isfile(ca_file)):
@@ -128,8 +134,29 @@ class ManagedCredentials:
             workspace_id=_required_uuid(oauth, "workspace_id"),
             client_id=_required_uuid(oauth, "client_id"),
             client_secret=client_secret,
+            expires_at=_valid_expiry(_required_string(oauth, "expires_at")),
             ca_file=ca_file,
         )
+
+
+def _has_managed_secret(definition: Mapping[str, Any], config: Config) -> bool:
+    refresh_token = definition.get("refresh_token")
+    updater = definition.get("refresh_token_updater")
+    if definition.get("use_profile_assertion") or (refresh_token is None and updater is None):
+        return False
+
+    parameters = definition.get("parameters") or {}
+    templates = (refresh_token, definition.get("client_id"), definition.get("client_secret"))
+    values = [
+        InterpolatedString.create(template, parameters=parameters).eval(config)
+        for template in templates
+        if isinstance(template, str)
+    ]
+    if updater is not None:
+        # A login with an updater reads its refresh token from this path and not from the template.
+        path = updater.get("refresh_token_config_path") or ["credentials", "refresh_token"]
+        values.append(dpath.get(config, path, default=None))  # type: ignore[arg-type]  # Reading needs no mutable mapping.
+    return MANAGED_CREDENTIAL_PLACEHOLDER in values
 
 
 def _invalid_file(reason: str) -> AirbyteTracedException:
@@ -156,13 +183,14 @@ def _required_uuid(oauth: Mapping[str, Any], name: str) -> str:
         raise _invalid_file(f"'{name}' is not a UUID") from None
 
 
-def _validate_expiry(value: str) -> None:
+def _valid_expiry(value: str) -> AirbyteDateTime:
     try:
         expires_at = datetime.fromisoformat(value)
     except ValueError:
         raise _invalid_file("'expires_at' is not a timestamp") from None
     if expires_at.tzinfo is None:
         raise _invalid_file("'expires_at' has no time zone")
+    return AirbyteDateTime.from_datetime(expires_at)
 
 
 def _valid_token_url(url: str, allow_http: bool) -> str:
@@ -219,6 +247,53 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
         with self._states_lock:
             self._state = self._states.setdefault(credentials, _TokenState())
 
+    def get_access_token(self) -> str:
+        self._ensure_access_has_not_ended()
+        return super().get_access_token()
+
+    def _ensure_access_has_not_ended(self) -> None:
+        if ab_datetime_now() >= self._credentials.expires_at:
+            # Not a config error, because running the job again gives it new access.
+            raise AirbyteTracedException(
+                message="This job's access to the connected account has ended. Run the job again.",
+                internal_message=f"The managed credentials expired at {self._credentials.expires_at}.",
+                failure_type=FailureType.transient_error,
+            )
+
+    def replace_rejected_token(self, request: requests.PreparedRequest) -> None:
+        """Get a token other than the one that the API rejected in `request`.
+
+        The service may return the same token for a while, for example until its own renewal is done.
+        """
+        with self._token_refresh_lock:
+            rejected = self._state.access_token
+            if rejected is None or not any(
+                rejected in str(value) for value in request.headers.values()
+            ):
+                return  # Another stream replaced it while this request was under way.
+            for wait in (*_REJECTED_TOKEN_WAITS_SECONDS, None):
+                token, expiry_date = self.refresh_access_token()
+                self.access_token = token
+                self.set_token_expiry_date(expiry_date)
+                if token != rejected:
+                    return
+                if wait is not None:
+                    time.sleep(wait)
+            failure = AirbyteTracedException(
+                message="The connected account's access token was rejected and no newer one is available yet. Try again later.",
+                internal_message="The account service kept returning the access token that the API rejected.",
+                failure_type=FailureType.transient_error,
+            )
+            self._reuse_failure(failure)
+            raise failure
+
+    def _reuse_failure(self, failure: AirbyteTracedException) -> None:
+        refused = failure.failure_type == FailureType.config_error
+        self._state.failure = failure
+        self._state.failure_reused_until = (
+            math.inf if refused else time.monotonic() + _FAILURE_REUSE_SECONDS
+        )
+
     def refresh_access_token(self) -> Tuple[str, AirbyteDateTime]:
         """Ask the account service for a token. The caller holds the refresh lock.
 
@@ -226,6 +301,7 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
         would otherwise ask again, and wait through its own retries while the service is down. Refused
         access is final for the job. Other failures are reused for a short time.
         """
+        self._ensure_access_has_not_ended()
         state = self._state
         if state.failure and time.monotonic() < state.failure_reused_until:
             raise AirbyteTracedException(
@@ -236,11 +312,7 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
         try:
             token, lifetime = self._request_token_with_retries()
         except AirbyteTracedException as failure:
-            refused = failure.failure_type == FailureType.config_error
-            state.failure = failure
-            state.failure_reused_until = (
-                math.inf if refused else time.monotonic() + _FAILURE_REUSE_SECONDS
-            )
+            self._reuse_failure(failure)
             raise
         state.failure = None
         return token, ab_datetime_now() + lifetime
@@ -267,6 +339,7 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
             time.sleep(wait)
 
     def _request_token(self) -> Tuple[str, timedelta]:
+        self._ensure_access_has_not_ended()
         credentials = self._credentials
         # The entrypoint replaces the list of secrets after the authenticators are built, so secrets
         # are registered when they are used and not when they are loaded.
@@ -292,15 +365,18 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
         if response.status_code == 200:
             return self._parse_token(response)
 
-        reason = f"HTTP {response.status_code}, {self._error_code(response)}"
-        if response.status_code == 429 or response.status_code >= 500:
-            raise _RetryableTokenError(reason, self._retry_after(response))
-        if response.status_code in _ACCESS_ENDED_STATUS_CODES:
+        status, code = response.status_code, self._error_code(response)
+        reason = f"HTTP {status}, {code}"
+        if status in _REFUSAL_STATUS_CODES and code in _REFUSAL_ERROR_CODES:
             raise AirbyteTracedException(
                 message="Access to the connected account was refused. Reconnect the account, or run the job again if its access has ended.",
                 internal_message=f"The account service refused a managed access token: {reason}",
                 failure_type=FailureType.config_error,
             )
+        # Without the contract's error code, a refusal can come from a proxy in front of the service.
+        is_stray_refusal = status in _REFUSAL_STATUS_CODES and code != "invalid_request"
+        if status == 429 or status >= 500 or is_stray_refusal:
+            raise _RetryableTokenError(reason, self._retry_after(response))
         raise self._unexpected_response(reason)
 
     @classmethod
@@ -389,7 +465,7 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
         return self._state.expiry_date
 
     def set_token_expiry_date(self, value: AirbyteDateTime) -> None:
-        self._state.expiry_date = value
+        self._state.expiry_date = min(value, self._credentials.expires_at)
 
     def get_token_refresh_endpoint(self) -> str:
         return self._credentials.token_url
@@ -455,6 +531,9 @@ class _ManagedTokenMixin(AbstractOauth2Authenticator):
 
     def refresh_access_token(self) -> Tuple[str, AirbyteDateTime]:
         return self._managed.refresh_access_token()
+
+    def replace_rejected_token(self, request: requests.PreparedRequest) -> None:
+        self._managed.replace_rejected_token(request)
 
     def token_has_expired(self) -> bool:
         return self._managed.token_has_expired()
