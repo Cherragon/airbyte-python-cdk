@@ -11,7 +11,7 @@ fingerprints and reject ambiguous partial approval of identical components.
 
 import re
 from dataclasses import dataclass
-from typing import Any, Dict, Mapping, Optional, Set, Type
+from typing import Any, Dict, Mapping, NoReturn, Optional, Set, Type
 
 import requests
 from pydantic.v1 import BaseModel
@@ -37,6 +37,7 @@ from airbyte_cdk.sources.declarative.models.declarative_component_schema import 
     SessionTokenAuthenticator as SessionModel,
 )
 from airbyte_cdk.sources.declarative.requesters.request_option import RequestOptionType
+from airbyte_cdk.sources.streams.managed_request import ManagedRequestAuthenticator
 from airbyte_cdk.utils.traced_exception import AirbyteTracedException
 
 _MODELS: Dict[str, Type[BaseModel]] = {
@@ -47,7 +48,7 @@ _MODELS: Dict[str, Type[BaseModel]] = {
 }
 
 
-def reject(message: str) -> None:
+def reject(message: str) -> NoReturn:
     raise AirbyteTracedException(
         message="This managed connector release cannot use the approved credential.",
         internal_message=message,
@@ -67,7 +68,6 @@ class ManagedAuthPolicy:
     def __init__(self, credentials: ManagedCredentials, manifest: Mapping[str, Any]) -> None:
         if credentials.scope is None:
             reject("Missing managed operation scope.")
-        assert credentials.scope is not None
         approved = dict(credentials.scope.authenticators)
         occurrences: Dict[str, Set[str]] = {}
         selected: Dict[str, str] = {}
@@ -84,6 +84,7 @@ class ManagedAuthPolicy:
                 if path in approved:
                     if (
                         parent_type != "HttpRequester"
+                        or not isinstance(kind, str)
                         or kind != approved[path]
                         or kind not in _MODELS
                     ):
@@ -111,10 +112,10 @@ class ManagedAuthPolicy:
 
         if manifest.get("dynamic_streams"):
             reject("Dynamic streams require a separately qualified managed runtime.")
-        spec = manifest.get("spec") or {}
+        rules = (manifest.get("spec") or {}).get("config_normalization_rules") or {}
         if (
-            spec.get("config_transformations")
-            or spec.get("config_migrations")
+            rules.get("transformations")
+            or rules.get("config_migrations")
             or (manifest.get("check") or {}).get("config_overrides")
         ):
             reject(
@@ -197,7 +198,7 @@ class ManagedTokenProvider(TokenProvider):
 
 
 @dataclass
-class ManagedBearerAuthenticator(BearerAuthenticator):
+class ManagedBearerAuthenticator(BearerAuthenticator, ManagedRequestAuthenticator):
     def credential_time_remaining(self) -> float:
         assert isinstance(self.token_provider, ManagedTokenProvider)
         return self.token_provider.authenticator.credential_time_remaining()
@@ -212,7 +213,7 @@ class ManagedBearerAuthenticator(BearerAuthenticator):
 
 
 @dataclass
-class ManagedApiKeyAuthenticator(ApiKeyAuthenticator):
+class ManagedApiKeyAuthenticator(ApiKeyAuthenticator, ManagedRequestAuthenticator):
     """Keep stock header injection, including approved session-token templates."""
 
     managed: ManagedTokenProvider

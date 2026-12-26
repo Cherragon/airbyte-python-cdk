@@ -407,7 +407,10 @@ class HttpClient:
         max_retries = self._max_retries
         max_tries = max(0, max_retries) + 1
         max_time: float = self._max_time
-        before_wait = self._check_retry_wait if self._deadline is not None else None
+        waits_are_limited = self._deadline is not None or isinstance(
+            getattr(self._session, "auth", None), ManagedRequestAuthenticator
+        )
+        before_wait = self._check_retry_wait if waits_are_limited else None
         retry_options: Dict[str, Any] = {}
         send = self._send
         if retry_budget is not None:
@@ -533,8 +536,13 @@ class HttpClient:
                 )
 
     def _check_retry_wait(self, seconds: float) -> None:
-        assert self._deadline is not None
-        if seconds >= remaining_time(self._deadline):
+        if self._deadline is not None and seconds >= remaining_time(self._deadline):
+            raise deadline_exceeded()
+        authenticator = getattr(self._session, "auth", None)
+        if (
+            isinstance(authenticator, ManagedRequestAuthenticator)
+            and seconds >= authenticator.credential_time_remaining()
+        ):
             raise deadline_exceeded()
 
     def _send(
@@ -562,7 +570,7 @@ class HttpClient:
                 MANAGED_CREDENTIAL_PLACEHOLDER,
             )
 
-            values = [request.url or "", *request.headers.values()]
+            values: List[Union[str, bytes]] = [request.url or "", *request.headers.values()]
             if isinstance(request.body, (str, bytes)):
                 values.append(request.body)
             authorization = request.headers.get("Authorization", "")
@@ -573,9 +581,9 @@ class HttpClient:
                     pass
             marker = MANAGED_CREDENTIAL_PLACEHOLDER
             if any(
-                marker.encode() in value
-                if isinstance(value, bytes)
-                else marker in urllib.parse.unquote(value)
+                marker in urllib.parse.unquote(value)
+                if isinstance(value, str)
+                else marker.encode() in value
                 for value in values
             ):
                 raise AirbyteTracedException(
@@ -650,31 +658,29 @@ class HttpClient:
             )
             self._message_repository.log_message(
                 Level.DEBUG,
-                lambda: (
-                    _as_auxiliary_request_log(
-                        formatter(response),
-                        title=(
-                            f"Stream '{self._name}' page rejected, retrying with a smaller page size"
-                            if error_resolution.response_action == ResponseAction.REDUCE_PAGE_SIZE
-                            else f"Stream '{self._name}' request window rejected, retrying with a smaller window"
-                        ),
-                        description=(
-                            (
-                                f"Request for stream '{self._name}' whose response asked for a smaller page. The "
-                                f"same page is requested again with a reduced page size, so this request produced "
-                                f"no records."
-                            )
-                            if error_resolution.response_action == ResponseAction.REDUCE_PAGE_SIZE
-                            else (
-                                f"Request for stream '{self._name}' whose response asked for a smaller request "
-                                f"window. The window is split and re-read as smaller children, so this request "
-                                f"produced no records."
-                            )
-                        ),
-                    )
-                    if log_as_auxiliary
-                    else formatter(response)
-                ),
+                lambda: _as_auxiliary_request_log(
+                    formatter(response),
+                    title=(
+                        f"Stream '{self._name}' page rejected, retrying with a smaller page size"
+                        if error_resolution.response_action == ResponseAction.REDUCE_PAGE_SIZE
+                        else f"Stream '{self._name}' request window rejected, retrying with a smaller window"
+                    ),
+                    description=(
+                        (
+                            f"Request for stream '{self._name}' whose response asked for a smaller page. The "
+                            f"same page is requested again with a reduced page size, so this request produced "
+                            f"no records."
+                        )
+                        if error_resolution.response_action == ResponseAction.REDUCE_PAGE_SIZE
+                        else (
+                            f"Request for stream '{self._name}' whose response asked for a smaller request "
+                            f"window. The window is split and re-read as smaller children, so this request "
+                            f"produced no records."
+                        )
+                    ),
+                )
+                if log_as_auxiliary
+                else formatter(response),
             )
 
         self._handle_error_resolution(
@@ -835,7 +841,11 @@ class HttpClient:
                 self._token_refresh_outcomes[request] = False
                 try:
                     if isinstance(self._session.auth, TokenReplacingAuthenticator):
-                        self._session.auth.replace_rejected_token(request)
+                        # A redirect is followed with a copy of the request, which can hold a
+                        # newer token than the one the request started with.
+                        self._session.auth.replace_rejected_token(
+                            response.request if response is not None else request
+                        )
                     elif self._auth_header_changed_since(request):
                         self._logger.info(
                             "OAuth token was already replaced since this request was sent; retrying with the current token without refreshing again."

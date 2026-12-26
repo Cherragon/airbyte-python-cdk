@@ -1013,6 +1013,7 @@ class ModelToComponentFactory:
     def _create_managed_authenticator(
         self, model: BaseModel, config: Config, credentials: ManagedCredentials
     ) -> DeclarativeAuthenticator:
+        parameters = getattr(model, "parameters", None) or {}
         provider = ManagedTokenProvider(ManagedOauth2Authenticator(credentials))
         if isinstance(model, OAuthAuthenticatorModel):
             return provider.authenticator
@@ -1021,7 +1022,7 @@ class ModelToComponentFactory:
             and model.request_authentication.type == "Bearer"
         ):
             return ManagedBearerAuthenticator(
-                config=config, token_provider=provider, parameters=model.parameters or {}
+                config=config, token_provider=provider, parameters=parameters
             )
         template = None
         if isinstance(model, SessionTokenAuthenticatorModel):
@@ -1034,14 +1035,14 @@ class ModelToComponentFactory:
                 ApiKeyAuthenticatorModel(
                     type="ApiKeyAuthenticator",
                     api_token="",
-                    inject_into=model.request_authentication.inject_into,
-                ),
+                    inject_into=model.request_authentication.inject_into,  # type: ignore[union-attr] # bearer is handled above
+                ),  # type: ignore[call-arg] # $parameters and header default to None
                 config,
                 token_provider=InterpolatedSessionTokenProvider(
                     config=config,
                     api_token=template,
                     session_token_provider=provider,
-                    parameters=model.parameters or {},
+                    parameters=parameters,
                 ),
             )
         elif isinstance(model, ApiKeyAuthenticatorModel):
@@ -1060,7 +1061,7 @@ class ModelToComponentFactory:
                     config=config,
                     api_token=template,
                     session_token_provider=provider,
-                    parameters=model.parameters or {},
+                    parameters=parameters,
                 ),
             )
         else:
@@ -1069,10 +1070,10 @@ class ModelToComponentFactory:
             request_option=stock.request_option,
             token_provider=stock.token_provider,
             config=config,
-            parameters=model.parameters or {},
+            parameters=parameters,
             managed=provider,
             template=template,
-            template_parameters=model.parameters or {},
+            template_parameters=parameters,
         )
 
     def get_model_deprecations(self) -> List[ConnectorBuilderLogMessage]:

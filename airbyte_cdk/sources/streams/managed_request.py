@@ -2,24 +2,28 @@
 
 """Transport capability for workload-scoped authentication (no HTTP client imports)."""
 
-from typing import Protocol, runtime_checkable
+from abc import ABC, abstractmethod
 
 import requests
 from urllib3.exceptions import LocationParseError
 from urllib3.util import parse_url
 
 
-@runtime_checkable
-class ManagedRequestAuthenticator(Protocol):
+class ManagedRequestAuthenticator(ABC):
     """A workload-scoped credential must still be valid when bytes are sent.
 
     Transport calls this after rate-limit admission, including redirect hops, not
     only when a request is constructed. The returned duration bounds waiting.
+
+    This is a base class and not a protocol, because it turns restrictions on. Before Python 3.12
+    a protocol also matches an unmanaged authenticator that forwards unknown attributes.
     """
 
+    @abstractmethod
     def credential_time_remaining(self) -> float:
         pass
 
+    @abstractmethod
     def authorize_for_send(self, request: requests.PreparedRequest) -> None:
         pass
 

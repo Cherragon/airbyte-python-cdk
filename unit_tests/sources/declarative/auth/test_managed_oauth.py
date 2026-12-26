@@ -6,6 +6,7 @@ import json
 import logging
 import ssl
 import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -60,6 +61,7 @@ from airbyte_cdk.sources.streams.http.requests_native_auth import Oauth2Authenti
 from airbyte_cdk.sources.streams.http.requests_native_auth.abstract_oauth import (
     MANAGED_CREDENTIAL_PLACEHOLDER,
 )
+from airbyte_cdk.sources.streams.managed_request import ManagedRequestAuthenticator
 from airbyte_cdk.test.catalog_builder import CatalogBuilder, ConfiguredAirbyteStreamBuilder
 from airbyte_cdk.test.entrypoint_wrapper import read
 from airbyte_cdk.utils import AirbyteTracedException
@@ -1604,3 +1606,272 @@ def test_managed_absolute_pagination_cannot_change_origin(attempt_file, service,
         requester.send_request(path=provider.url + API_PATH)
     assert not service.requests
     assert not provider.api_requests
+
+
+@pytest.mark.parametrize("path", ["{url}/api?page=2", "/api?page=2"])
+def test_managed_same_origin_pagination_is_allowed(attempt_file, service, path):
+    requester = _managed_requester(
+        attempt_file, service, None, "oauth", url_base=service.url, path="/first"
+    )
+    service.accepted = {"Bearer token-1"}
+    assert requester.send_request(path=path.format(url=service.url)).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "url, same",
+    [
+        ("https://api.example.com:443/next", True),
+        ("HTTPS://API.EXAMPLE.COM/next", True),
+        ("http://api.example.com/next", False),
+        ("https://api.example.com:8443/next", False),
+        ("https://api.example.com.evil.test/next", False),
+        ("https://api.example.com@evil.test/next", False),
+        ("https://evil.test\\@api.example.com/next", False),
+        ("//evil.test/next", False),
+    ],
+)
+def test_managed_pagination_origin_is_compared_exactly(attempt_file, service, url, same):
+    requester = _managed_requester(
+        attempt_file, service, None, "oauth", url_base="https://api.example.com/v1", path="/first"
+    )
+    if same:
+        assert requester._get_url(path=url)
+    else:
+        # The path is what a response could supply as the next page.
+        with pytest.raises(AirbyteTracedException, match="different HTTP origin"):
+            requester._get_url(path=url)
+
+
+def test_unmanaged_requests_may_change_origin(service, provider):
+    from airbyte_cdk.sources.declarative.models.declarative_component_schema import HttpRequester
+
+    requester = ModelToComponentFactory().create_component(
+        HttpRequester,
+        {
+            "type": "HttpRequester",
+            "url_base": service.url,
+            "path": "/first",
+            "authenticator": {"type": "BearerAuthenticator", "api_token": "own-token"},
+        },
+        {},
+        name="unmanaged",
+    )
+    provider.accepted = {"Bearer own-token"}
+    assert requester.send_request(path=provider.url + API_PATH).status_code == 200
+    assert provider.api_requests == ["Bearer own-token"]
+
+
+def test_an_authenticator_without_a_managed_login_is_never_treated_as_managed(service):
+    """Structural checks match any object that answers to every name, such as a mock."""
+    from unittest.mock import MagicMock
+
+    from requests.auth import AuthBase
+
+    class Delegating(AuthBase):
+        def __init__(self, target):
+            self.target = target
+
+        def __getattr__(self, name):
+            return getattr(self.target, name)
+
+        def __call__(self, request):
+            request.headers["Authorization"] = "Bearer own-token"
+            return request
+
+    service.accepted = {"Bearer own-token"}
+    for authenticator in (Delegating(MagicMock()), MagicMock(spec=ManagedOauth2Authenticator)):
+        is_managed = isinstance(authenticator, ManagedRequestAuthenticator)
+        assert is_managed == (type(authenticator) is not Delegating)
+    client = HttpClient(
+        name="stream",
+        logger=logging.getLogger("airbyte"),
+        authenticator=Delegating(MagicMock()),
+        use_cache=True,
+    )
+    assert client._use_cache
+    response = client.send_request("GET", service.url + API_PATH, request_kwargs={})[1]
+    assert response.status_code == 200
+
+
+class TickingBudget:
+    """A rate limit that makes every request wait for `seconds` on the frozen clock."""
+
+    def __init__(self, clock, seconds):
+        self.clock, self.seconds = clock, seconds
+
+    def acquire_call(self, request, block=True, timeout=None):
+        assert timeout is not None and timeout > 0
+        self.clock.tick(delta=timedelta(seconds=self.seconds))
+
+    def update_from_response(self, request, response):
+        pass
+
+
+def test_a_retry_that_waits_past_the_new_tokens_lifetime_renews_again(
+    attempt_file, service, monkeypatch
+):
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    with freeze_time("2026-12-26T12:00:00Z") as clock:
+        requester = _managed_requester(attempt_file, service, service.url + API_PATH, "oauth")
+        requester._http_client._session._api_budget = TickingBudget(clock, 31)
+        service.answer(
+            token("token-1", expires_in=60),
+            token("token-2", expires_in=30),
+            token("token-3", expires_in=60),
+        )
+        service.accepted = {"Bearer token-3"}
+        assert requester.send_request().status_code == 200
+    assert service.api_requests == ["Bearer token-1", "Bearer token-3"]
+    assert len(service.requests) == 3
+
+
+def test_a_token_rejected_after_a_redirect_is_the_one_replaced(attempt_file, service, monkeypatch):
+    """The token can change between the first request and the redirect target."""
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    seen = []
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            sent = self.headers.get("Authorization")
+            seen.append((self.path, sent))
+            if self.path == "/first":
+                self.send_response(302)
+                self.send_header("Location", "/target")
+            else:
+                self.send_response(200 if sent == "Bearer token-3" else 401)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        with freeze_time("2026-12-26T12:00:00Z") as clock:
+            requester = _managed_requester(
+                attempt_file, service, f"http://127.0.0.1:{server.server_port}/first", "oauth"
+            )
+            requester._http_client._session._api_budget = TickingBudget(clock, 31)
+            service.answer(
+                token("token-1", expires_in=40),
+                token("token-2", expires_in=600),
+                token("token-3", expires_in=600),
+            )
+            assert requester.send_request().status_code == 200
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert seen == [
+        ("/first", "Bearer token-1"),
+        ("/target", "Bearer token-2"),
+        ("/first", "Bearer token-3"),
+        ("/target", "Bearer token-3"),
+    ]
+
+
+def test_concurrent_streams_renew_once_after_a_shared_rate_wait(attempt_file, service):
+    """Real clock: every stream is admitted after the token that signed its request expired."""
+    service.answer(token("token-1", expires_in=1), token("token-2", expires_in=600))
+    service.accepted = {"Bearer token-2"}
+    requesters = [
+        _managed_requester(attempt_file, service, service.url + API_PATH, "oauth") for _ in range(8)
+    ]
+    admitted = threading.Barrier(len(requesters))
+
+    class Budget:
+        def acquire_call(self, request, block=True, timeout=None):
+            assert request.headers["Authorization"] == "Bearer token-1"
+            admitted.wait(10)
+            time.sleep(1.2)
+
+        def update_from_response(self, request, response):
+            pass
+
+    for requester in requesters:
+        requester._http_client._session._api_budget = Budget()
+    with ThreadPoolExecutor(len(requesters)) as pool:
+        responses = list(pool.map(lambda requester: requester.send_request(), requesters))
+    assert [response.status_code for response in responses] == [200] * len(requesters)
+    assert service.api_requests == ["Bearer token-2"] * len(requesters)
+    assert len(service.requests) == 2
+
+
+@pytest.mark.parametrize("lease_seconds, waits", [(60, False), (7200, True)])
+def test_a_retry_never_waits_past_the_end_of_access(
+    attempt_file, service, monkeypatch, lease_seconds, waits
+):
+    slept = []
+    monkeypatch.setattr("time.sleep", slept.append)
+    doc = json.loads(attempt_file.read_text())
+    doc["oauth"]["expires_at"] = (ab_datetime_now() + timedelta(seconds=lease_seconds)).isoformat()
+    attempt_file.write_text(json.dumps(doc))
+
+    class Hourly:
+        def backoff_time(self, response_or_exception, attempt_count):
+            return 3600
+
+    logger = logging.getLogger("airbyte")
+    client = HttpClient(
+        name="stream",
+        logger=logger,
+        authenticator=ManagedOauth2Authenticator(ManagedCredentials.from_environment()),
+        error_handler=HttpStatusErrorHandler(
+            logger,
+            error_mapping={
+                401: ErrorResolution(ResponseAction.RETRY, FailureType.transient_error, "busy")
+            },
+            max_retries=1,
+        ),
+        backoff_strategy=Hourly(),
+    )
+    with pytest.raises(AirbyteTracedException) as error:
+        client.send_request("GET", service.url + API_PATH, request_kwargs={})
+    assert error.value.failure_type == FailureType.transient_error
+    assert [seconds for seconds in slept if seconds] == ([3601] if waits else [])
+    assert len(service.api_requests) == (2 if waits else 1)
+
+
+@pytest.mark.parametrize(
+    "problem, failure_type",
+    [("invalid file", "system_error"), ("ended", "transient_error"), ("operation", "config_error")],
+)
+def test_managed_startup_failures_say_who_can_fix_them(
+    attempt_file, monkeypatch, capsys, problem, failure_type
+):
+    from airbyte_cdk.cli.source_declarative_manifest import _run
+
+    doc = json.loads(attempt_file.read_text())
+    if problem == "invalid file":
+        del doc["oauth"]["token_url"]
+    elif problem == "ended":
+        doc["oauth"]["expires_at"] = "2020-01-01T00:00:00Z"
+    args = ["discover" if problem == "operation" else "read", "--config", "c", "--catalog", "c"]
+    attempt_file.write_text(json.dumps(doc))
+    with pytest.raises(SystemExit) as stopped:
+        _run.handle_command(args)
+    assert stopped.value.code == 1
+    output = capsys.readouterr().out
+    error = json.loads(output.strip().splitlines()[-1])["trace"]["error"]
+    assert error["failure_type"] == failure_type
+    assert SECRET not in output
+
+
+@pytest.mark.parametrize("rule", ["config_migrations", "transformations"])
+def test_manifests_that_rewrite_the_config_are_refused(attempt_file, rule):
+    """The rules are nested in the spec, as in the published Gmail manifest."""
+    login = {"type": "OAuthAuthenticator", "refresh_token": "{{ config['refresh_token'] }}"}
+    manifest = {
+        "streams": [
+            {"retriever": {"requester": {"type": "HttpRequester", "authenticator": login}}}
+        ],
+        "spec": {
+            "type": "Spec",
+            "config_normalization_rules": {"type": "ConfigNormalizationRules", rule: [{}]},
+        },
+    }
+    with pytest.raises(AirbyteTracedException) as error:
+        ManagedAuthPolicy(ManagedCredentials.from_environment(), manifest)
+    assert "Config migrations" in error.value.internal_message
+    manifest["spec"]["config_normalization_rules"][rule] = []
+    ManagedAuthPolicy(ManagedCredentials.from_environment(), manifest)

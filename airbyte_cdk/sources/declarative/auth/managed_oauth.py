@@ -26,6 +26,7 @@ from airbyte_cdk.sources.declarative.auth.declarative_authenticator import Decla
 from airbyte_cdk.sources.streams.http.requests_native_auth.abstract_oauth import (
     AbstractOauth2Authenticator,
 )
+from airbyte_cdk.sources.streams.managed_request import ManagedRequestAuthenticator
 from airbyte_cdk.utils.airbyte_secrets_utils import add_to_secrets
 from airbyte_cdk.utils.datetime_helpers import AirbyteDateTime, ab_datetime_now
 from airbyte_cdk.utils.traced_exception import AirbyteTracedException
@@ -264,7 +265,9 @@ class _TokenState:
     failure_reused_until: float = 0.0
 
 
-class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthenticator):
+class ManagedOauth2Authenticator(
+    AbstractOauth2Authenticator, DeclarativeAuthenticator, ManagedRequestAuthenticator
+):
     """
     Gets access tokens from an account service that holds the user's OAuth login.
 

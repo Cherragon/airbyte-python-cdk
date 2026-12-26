@@ -818,11 +818,8 @@ class LimiterMixin(MIXIN_BASE):
 
     def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
         """Send a request with rate-limiting."""
-        managed = (
-            self.auth
-            if isinstance(getattr(self, "auth", None), ManagedRequestAuthenticator)
-            else None
-        )
+        auth: Any = getattr(self, "auth", None)
+        managed = auth if isinstance(auth, ManagedRequestAuthenticator) else None
         # The limiter may block longer than either the token or the operation lease.
         # Budget waits and subsequent token renewal must respect both deadlines.
         deadline = self._deadline

@@ -46,6 +46,7 @@ from airbyte_cdk.sources.declarative.auth.managed_auth_policy import reject
 from airbyte_cdk.sources.declarative.auth.managed_oauth import (
     MANAGED_CREDENTIALS_FILE_ENV,
     ManagedCredentials,
+    ManagedOauth2Authenticator,
 )
 from airbyte_cdk.sources.declarative.concurrent_declarative_source import (
     ConcurrentDeclarativeSource,
@@ -111,11 +112,12 @@ def handle_command(args: list[str]) -> None:
             assert credentials is not None
             source = _get_managed_source(args, credentials)
         except Exception as error:
-            message = (
-                error.message
-                if isinstance(error, AirbyteTracedException)
-                else "Managed connector initialization failed."
-            )
+            # Only this module's own errors are reported in full. Others can hold the configuration.
+            trace = AirbyteErrorTraceMessage(message="Managed connector initialization failed.")
+            if isinstance(error, AirbyteTracedException):
+                trace = AirbyteErrorTraceMessage(
+                    message=error.message or trace.message, failure_type=error.failure_type
+                )
             print(
                 orjson.dumps(
                     AirbyteMessageSerializer.dump(
@@ -124,7 +126,7 @@ def handle_command(args: list[str]) -> None:
                             trace=AirbyteTraceMessage(
                                 type=TraceType.ERROR,
                                 emitted_at=ab_datetime_now().to_epoch_millis(),
-                                error=AirbyteErrorTraceMessage(message=message),
+                                error=trace,
                             ),
                         )
                     )
@@ -144,9 +146,8 @@ def _get_managed_source(
     scope = credentials.scope
     if scope is None or args[0].upper() != scope.operation:
         reject("The managed operation scope does not match the connector command.")
-    assert scope is not None
-    if ab_datetime_now() >= credentials.expires_at:
-        reject("The managed operation capability has expired.")
+    # Raises when the operation's access has ended.
+    ManagedOauth2Authenticator(credentials).credential_time_remaining()
     from packaging.version import Version
 
     version = Version(installed_version("airbyte-cdk"))
