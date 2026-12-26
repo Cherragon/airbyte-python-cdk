@@ -84,6 +84,7 @@ from airbyte_cdk.sources.streams.http.requests_native_auth.protocols import (
     TokenRotatingAuthenticator,
 )
 from airbyte_cdk.sources.streams.http.tcp_keepalive import TcpKeepaliveHTTPAdapter
+from airbyte_cdk.sources.streams.managed_request import ManagedRequestAuthenticator, managed_origin
 from airbyte_cdk.utils.airbyte_secrets_utils import _redact_secrets
 from airbyte_cdk.utils.constants import ENV_REQUEST_CACHE_PATH
 from airbyte_cdk.utils.stream_status_utils import (
@@ -205,13 +206,22 @@ class HttpClient:
         """
         self._name = name
         self._deadline = deadline
-        self._restrict_redirects_to_same_origin = restrict_redirects_to_same_origin
+        managed = isinstance(authenticator, ManagedRequestAuthenticator)
+        self._restrict_redirects_to_same_origin = restrict_redirects_to_same_origin or managed
+        # A cached request can serialize arbitrary custom credential headers and
+        # response echoes. Disable caching for managed authentication until the
+        # cache has a scoped, secret-free representation.
+        if managed and session is not None:
+            raise AirbyteTracedException(
+                message="Managed authentication requires the credential-aware HTTP transport.",
+                failure_type=FailureType.config_error,
+            )
         self._session_manages_deadline = session is None
         self._api_budget: APIBudget = api_budget or APIBudget(policies=[])
         if session:
             self._session = session
         else:
-            self._use_cache = use_cache
+            self._use_cache = use_cache and not managed
             self._session = self._request_session()
             if use_tcp_keepalive:
                 tcp_keepalive_adapter = TcpKeepaliveHTTPAdapter(
@@ -1027,6 +1037,14 @@ class HttpClient:
         Prepares and sends request and return request and response objects.
         """
 
+        if (
+            isinstance(getattr(self._session, "auth", None), ManagedRequestAuthenticator)
+            and managed_origin(url) is None
+        ):
+            raise AirbyteTracedException(
+                message="Managed authentication requires a valid absolute HTTP endpoint.",
+                failure_type=FailureType.config_error,
+            )
         request: requests.PreparedRequest = self._create_prepared_request(
             http_method=http_method,
             url=url,

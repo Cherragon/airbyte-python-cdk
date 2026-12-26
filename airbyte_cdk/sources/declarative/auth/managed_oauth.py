@@ -310,6 +310,14 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
                 failure_type=FailureType.transient_error,
             )
 
+    def credential_time_remaining(self) -> float:
+        self._ensure_access_has_not_ended()
+        return self._remaining_access_seconds()
+
+    def authorize_for_send(self, request: requests.PreparedRequest) -> None:
+        self(request)
+        self._ensure_access_has_not_ended()
+
     def replace_rejected_token(self, request: requests.PreparedRequest) -> None:
         self.replace_rejected_value(
             lambda value: request.headers.get("Authorization") == f"Bearer {value}"

@@ -3,12 +3,14 @@
 #
 
 import logging
+import re
 from dataclasses import InitVar, dataclass, field
 from typing import Any, Callable, Mapping, MutableMapping, Optional, Union
 from urllib.parse import urljoin
 
 import requests
 
+from airbyte_cdk.models import FailureType
 from airbyte_cdk.sources.declarative.auth.declarative_authenticator import (
     DeclarativeAuthenticator,
     NoAuth,
@@ -27,11 +29,13 @@ from airbyte_cdk.sources.streams.call_rate import APIBudget
 from airbyte_cdk.sources.streams.http import HttpClient
 from airbyte_cdk.sources.streams.http.error_handlers import ErrorHandler
 from airbyte_cdk.sources.streams.http.http_client import HttpRetryBudget
+from airbyte_cdk.sources.streams.managed_request import ManagedRequestAuthenticator, managed_origin
 from airbyte_cdk.sources.types import Config, EmptyString, StreamSlice, StreamState
 from airbyte_cdk.utils.mapping_helpers import (
     combine_mappings,
     get_interpolation_context,
 )
+from airbyte_cdk.utils.traced_exception import AirbyteTracedException
 
 
 @dataclass
@@ -99,6 +103,27 @@ class HttpRequester(Requester):
         else:
             self._request_options_provider = self.request_options_provider
         self._authenticator = self.authenticator or NoAuth(parameters=parameters)
+        self._managed_origin = None
+        if isinstance(self._authenticator, ManagedRequestAuthenticator):
+            # Derive the origin from the approved requester and its configuration,
+            # never from a next-page token, response, or stream slice. A literal
+            # origin can precede a dynamic path; otherwise resolve config alone.
+            template = self._url_base if self.url_base else self._url
+            prefix = re.match(r"^https?://[^/?#]+", template.string, re.IGNORECASE)
+            candidate = prefix.group(0) if prefix else ""
+            self._managed_origin = managed_origin(candidate)
+            if self._managed_origin is None:
+                try:
+                    candidate = str(template.eval(self.config, **get_interpolation_context()))
+                    self._managed_origin = managed_origin(candidate)
+                except Exception:
+                    # Interpolation exceptions can contain the source configuration.
+                    pass
+            if self._managed_origin is None:
+                raise AirbyteTracedException(
+                    message="The managed requester must have a fixed or configuration-resolved HTTP origin.",
+                    failure_type=FailureType.config_error,
+                )
         self._http_method = (
             HttpMethod[self.http_method] if isinstance(self.http_method, str) else self.http_method
         )
@@ -191,6 +216,11 @@ class HttpRequester(Requester):
             else url
         )
 
+        if self._managed_origin is not None and managed_origin(full_url) != self._managed_origin:
+            raise AirbyteTracedException(
+                message="The managed requester attempted to use a different HTTP origin.",
+                failure_type=FailureType.config_error,
+            )
         return full_url
 
     def get_url_base(

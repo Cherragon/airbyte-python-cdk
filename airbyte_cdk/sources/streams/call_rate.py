@@ -22,6 +22,7 @@ from urllib3.exceptions import LocationParseError
 from urllib3.util import parse_url
 
 from airbyte_cdk.models import FailureType
+from airbyte_cdk.sources.streams.managed_request import ManagedRequestAuthenticator, managed_origin
 from airbyte_cdk.utils.traced_exception import AirbyteTracedException
 
 # prevents mypy from complaining about missing session attributes in LimiterMixin
@@ -804,9 +805,11 @@ class LimiterMixin(MIXIN_BASE):
     def rebuild_auth(
         self, prepared_request: requests.PreparedRequest, response: requests.Response
     ) -> None:
-        if self._restrict_redirects_to_same_origin:
-            origin = _http_origin(response.url or "")
-            if origin is None or origin != _http_origin(prepared_request.url or ""):
+        managed = isinstance(getattr(self, "auth", None), ManagedRequestAuthenticator)
+        if self._restrict_redirects_to_same_origin or managed:
+            origin_fn = managed_origin if managed else _http_origin
+            origin = origin_fn(response.url or "")
+            if origin is None or origin != origin_fn(prepared_request.url or ""):
                 raise AirbyteTracedException(
                     message="The API redirected the request to a different origin. Configure the requester to use the final endpoint directly.",
                     failure_type=FailureType.config_error,
@@ -815,14 +818,42 @@ class LimiterMixin(MIXIN_BASE):
 
     def send(self, request: requests.PreparedRequest, **kwargs: Any) -> requests.Response:
         """Send a request with rate-limiting."""
-        if self._deadline is None:
+        managed = (
+            self.auth
+            if isinstance(getattr(self, "auth", None), ManagedRequestAuthenticator)
+            else None
+        )
+        # The limiter may block longer than either the token or the operation lease.
+        # Budget waits and subsequent token renewal must respect both deadlines.
+        deadline = self._deadline
+        if managed is not None:
+            if managed_origin(request.url or "") is None:
+                raise AirbyteTracedException(
+                    message="Managed authentication requires a valid HTTP origin.",
+                    failure_type=FailureType.config_error,
+                )
+            lease_deadline = time.monotonic() + managed.credential_time_remaining()
+            deadline = min(deadline, lease_deadline) if deadline is not None else lease_deadline
+        if deadline is None:
             self._api_budget.acquire_call(request)
         else:
             try:
-                self._api_budget.acquire_call(request, timeout=remaining_time(self._deadline))
+                self._api_budget.acquire_call(request, timeout=remaining_time(deadline))
             except CallRateLimitHit as exc:
+                if managed is not None:
+                    managed.credential_time_remaining()
                 raise deadline_exceeded() from exc
-            kwargs["timeout"] = cap_request_timeout(self._deadline, kwargs.get("timeout"))
+        if managed is not None:
+            # Refresh the prepared header after admission. Applies to each redirect hop
+            # too, because requests sends those through this same Session.send.
+            managed.credential_time_remaining()
+            if deadline is not None:
+                remaining_time(deadline)
+            managed.authorize_for_send(request)
+            lease_deadline = time.monotonic() + managed.credential_time_remaining()
+            deadline = min(deadline, lease_deadline) if deadline is not None else lease_deadline
+        if deadline is not None:
+            kwargs["timeout"] = cap_request_timeout(deadline, kwargs.get("timeout"))
         response = super().send(request, **kwargs)
         self._api_budget.update_from_response(request, response)
         return response

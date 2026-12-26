@@ -1122,7 +1122,7 @@ class TestRejectedToken:
         assert len(service.requests) == requested
         assert service.api_requests == ["Bearer token-1"]
 
-    def test_streams_replace_a_rejected_token_once(self, service, attempt_file, clock):
+    def test_streams_replace_a_rejected_token_once(self, service, attempt_file, clock, monkeypatch):
         service.answer(token("token-1"), token("token-2"), token("token-3"))
         service.accepted = {"Bearer token-2"}
         streams = [build() for _ in range(8)]
@@ -1130,18 +1130,20 @@ class TestRejectedToken:
         barrier = threading.Barrier(len(streams))
         sent_with_old_token = []
 
-        class Together(requests.Session):
-            def send(self, request, **kwargs):
-                response = super().send(request, **kwargs)
-                if response.status_code == 401:
-                    sent_with_old_token.append(request)
-                    barrier.wait(10)
-                return response
+        from airbyte_cdk.sources.streams.call_rate import LimiterSession
 
+        send = LimiterSession.send
+
+        def together(session, request, **kwargs):
+            response = send(session, request, **kwargs)
+            if response.status_code == 401:
+                sent_with_old_token.append(request)
+                barrier.wait(10)
+            return response
+
+        monkeypatch.setattr(LimiterSession, "send", together)
         with ThreadPoolExecutor(len(streams)) as pool:
-            responses = pool.map(
-                lambda stream: self.send(service, stream, session=Together()), streams
-            )
+            responses = pool.map(lambda stream: self.send(service, stream), streams)
             assert [response.status_code for response in responses] == [200] * len(streams)
         assert len(sent_with_old_token) == len(streams)
         assert len(service.requests) == 2
@@ -1434,3 +1436,171 @@ def test_managed_placeholder_without_trusted_operation_is_refused():
             config={"credentials": {"token": MANAGED_CREDENTIAL_PLACEHOLDER}},
             source_config={"version": "7.0.0", "type": "DeclarativeSource", "streams": []},
         )
+
+
+def _managed_requester(
+    attempt_file, service, url, kind, *, use_cache=False, path=None, url_base=None
+):
+    from airbyte_cdk.sources.declarative.models.declarative_component_schema import HttpRequester
+
+    key = {"type": "RequestOption", "inject_into": "header", "field_name": "x-access-token"}
+    auth = {
+        "oauth": {"type": "OAuthAuthenticator", "refresh_token": "{{ config['token'] }}"},
+        "bearer": {"type": "BearerAuthenticator", "api_token": "{{ config['token'] }}"},
+        "api-key": {
+            "type": "ApiKeyAuthenticator",
+            "api_token": "Key {{ config['token'] }}",
+            "inject_into": key,
+        },
+        "session": {
+            "type": "SessionTokenAuthenticator",
+            "session_token_path": ["access_token"],
+            "login_requester": {
+                "type": "HttpRequester",
+                "url": service.url + "/never-login",
+                "http_method": "POST",
+            },
+            "request_authentication": {
+                "type": "ApiKey",
+                "api_token": "Token {{ session_token }}",
+                "inject_into": key,
+            },
+        },
+    }[kind]
+    doc = json.loads(attempt_file.read_text())
+    doc["scope"]["authenticators"]["/streams/0/retriever/requester/authenticator"] = auth["type"]
+    attempt_file.write_text(json.dumps(doc))
+    requester = {
+        "type": "HttpRequester",
+        "authenticator": auth,
+        "http_method": "GET",
+        "use_cache": use_cache,
+    }
+    if url is not None:
+        requester["url"] = url
+    if url_base is not None:
+        requester["url_base"] = url_base
+    if path is not None:
+        requester["path"] = path
+    factory = ModelToComponentFactory()
+    factory.install_managed_authentication(
+        ManagedAuthPolicy(
+            ManagedCredentials.from_environment(),
+            {"streams": [{"retriever": {"requester": requester}}]},
+        )
+    )
+    return factory.create_component(
+        HttpRequester, requester, {"token": MANAGED_CREDENTIAL_PLACEHOLDER}, name="managed-review"
+    )
+
+
+_MANAGED_KINDS = [
+    ("oauth", "Bearer "),
+    ("bearer", "Bearer "),
+    ("api-key", "Key "),
+    ("session", "Token "),
+]
+
+
+@pytest.mark.parametrize("kind,prefix", _MANAGED_KINDS)
+@pytest.mark.parametrize("cross_origin", [True, False])
+def test_managed_redirect_origin(attempt_file, service, provider, kind, prefix, cross_origin):
+    # The first endpoint redirects to either itself or another local server.
+    # Both redirect and destination are synthetic; no external provider is used.
+    seen = []
+
+    class RedirectHandler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            seen.append(self.headers.get("Authorization") or self.headers.get("x-access-token"))
+            if self.path == "/redirect":
+                self.send_response(302)
+                self.send_header("Location", provider.url + API_PATH if cross_origin else "/target")
+                self.end_headers()
+            else:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), RedirectHandler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        requester = _managed_requester(
+            attempt_file, service, f"http://127.0.0.1:{server.server_port}/redirect", kind
+        )
+        if cross_origin:
+            with pytest.raises(AirbyteTracedException, match="different origin"):
+                requester.send_request()
+            assert seen == [prefix + "token-1"]
+            assert not provider.api_requests
+        else:
+            assert requester.send_request().status_code == 200
+            assert seen == [prefix + "token-1"] * 2
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.mark.parametrize("kind,prefix", _MANAGED_KINDS)
+def test_managed_cache_does_not_persist_credentials(
+    attempt_file, service, tmp_path, monkeypatch, kind, prefix
+):
+    monkeypatch.setenv("REQUEST_CACHE_PATH", str(tmp_path))
+    requester = _managed_requester(
+        attempt_file, service, service.url + API_PATH, kind, use_cache=True
+    )
+    service.accepted = {prefix + "token-1"}
+    assert requester.send_request().status_code == 200
+    assert requester.send_request().status_code == 200
+    assert service.api_requests == [prefix + "token-1"] * 2
+    assert not list(tmp_path.glob("*.sqlite*"))
+    assert not list(tmp_path.glob("*.db*"))
+
+
+@pytest.mark.parametrize("kind,prefix", _MANAGED_KINDS)
+@pytest.mark.parametrize("lease_expired", [True, False])
+def test_managed_credential_revalidated_after_rate_wait(
+    attempt_file, service, kind, prefix, lease_expired
+):
+    with freeze_time("2026-12-26T12:00:00Z") as fake_clock:
+        doc = json.loads(attempt_file.read_text())
+        doc["oauth"]["expires_at"] = (
+            "2026-12-26T12:01:00Z" if lease_expired else "2026-12-26T12:10:00Z"
+        )
+        attempt_file.write_text(json.dumps(doc))
+        requester = _managed_requester(attempt_file, service, service.url + API_PATH, kind)
+        service.answer(token("token-1", expires_in=30), token("token-2", expires_in=60))
+        service.accepted = {prefix + "token-2"}
+
+        class Budget:
+            def acquire_call(self, request, block=True, timeout=None):
+                assert timeout is not None and timeout > 0
+                fake_clock.tick(delta=timedelta(seconds=61 if lease_expired else 31))
+
+            def update_from_response(self, request, response):
+                pass
+
+        requester._http_client._session._api_budget = Budget()
+        if lease_expired:
+            with pytest.raises(AirbyteTracedException):
+                requester.send_request()
+            assert not service.api_requests
+            assert len(service.requests) == 1
+        else:
+            assert requester.send_request().status_code == 200
+            assert service.api_requests == [prefix + "token-2"]
+            assert len(service.requests) == 2
+
+
+def test_managed_absolute_pagination_cannot_change_origin(attempt_file, service, provider):
+    requester = _managed_requester(
+        attempt_file, service, None, "api-key", url_base=service.url, path="/first"
+    )
+    with pytest.raises(AirbyteTracedException, match="different HTTP origin"):
+        requester.send_request(path=provider.url + API_PATH)
+    assert not service.requests
+    assert not provider.api_requests

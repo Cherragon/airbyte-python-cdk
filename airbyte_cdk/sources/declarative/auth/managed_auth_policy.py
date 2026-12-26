@@ -112,9 +112,13 @@ class ManagedAuthPolicy:
         if manifest.get("dynamic_streams"):
             reject("Dynamic streams require a separately qualified managed runtime.")
         spec = manifest.get("spec") or {}
-        if spec.get("config_transformations") or spec.get("config_migrations"):
+        if (
+            spec.get("config_transformations")
+            or spec.get("config_migrations")
+            or (manifest.get("check") or {}).get("config_overrides")
+        ):
             reject(
-                "Config migrations and transformations are not qualified for managed credentials."
+                "Config migrations, transformations and check overrides are not qualified for managed credentials."
             )
         # Include any executable component outside streams in the ambiguity scan, not
         # just the approved stream paths (such as a check requester or API budget).
@@ -194,6 +198,14 @@ class ManagedTokenProvider(TokenProvider):
 
 @dataclass
 class ManagedBearerAuthenticator(BearerAuthenticator):
+    def credential_time_remaining(self) -> float:
+        assert isinstance(self.token_provider, ManagedTokenProvider)
+        return self.token_provider.authenticator.credential_time_remaining()
+
+    def authorize_for_send(self, request: requests.PreparedRequest) -> None:
+        self(request)
+        self.credential_time_remaining()
+
     def replace_rejected_token(self, request: requests.PreparedRequest) -> None:
         assert isinstance(self.token_provider, ManagedTokenProvider)
         self.token_provider.authenticator.replace_rejected_token(request)
@@ -206,6 +218,13 @@ class ManagedApiKeyAuthenticator(ApiKeyAuthenticator):
     managed: ManagedTokenProvider
     template: Optional[str] = None
     template_parameters: Optional[Mapping[str, Any]] = None
+
+    def credential_time_remaining(self) -> float:
+        return self.managed.authenticator.credential_time_remaining()
+
+    def authorize_for_send(self, request: requests.PreparedRequest) -> None:
+        self(request)
+        self.credential_time_remaining()
 
     def __post_init__(self, parameters: Mapping[str, Any]) -> None:
         if self.request_option.inject_into != RequestOptionType.header:
