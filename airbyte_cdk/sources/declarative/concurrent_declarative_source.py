@@ -49,6 +49,8 @@ from airbyte_cdk.models.airbyte_protocol_serializers import AirbyteMessageSerial
 from airbyte_cdk.sources import Source
 from airbyte_cdk.sources.concurrent_source.concurrent_source import ConcurrentSource
 from airbyte_cdk.sources.connector_state_manager import ConnectorStateManager
+from airbyte_cdk.sources.declarative.auth.managed_auth_policy import ManagedAuthPolicy, reject
+from airbyte_cdk.sources.declarative.auth.managed_oauth import ManagedCredentials
 from airbyte_cdk.sources.declarative.checks import COMPONENTS_CHECKER_TYPE_MAPPING
 from airbyte_cdk.sources.declarative.checks.connection_checker import ConnectionChecker
 from airbyte_cdk.sources.declarative.concurrency_level import ConcurrencyLevel
@@ -103,6 +105,9 @@ from airbyte_cdk.sources.message.repository import InMemoryMessageRepository
 from airbyte_cdk.sources.streams.concurrent.abstract_stream import AbstractStream
 from airbyte_cdk.sources.streams.concurrent.default_stream import DefaultStream
 from airbyte_cdk.sources.streams.concurrent.partitions.types import QueueItem
+from airbyte_cdk.sources.streams.http.requests_native_auth.abstract_oauth import (
+    MANAGED_CREDENTIAL_PLACEHOLDER,
+)
 from airbyte_cdk.sources.utils.schema_helpers import NO_EXTERNAL_SCHEMA_RETRIEVAL
 from airbyte_cdk.sources.utils.slice_logger import (
     AlwaysLogSliceLogger,
@@ -210,6 +215,7 @@ class ConcurrentDeclarativeSource(Source):
         config_path: Optional[str] = None,
         custom_components_trusted: bool = True,
         builder_request_deadline: Optional[float] = None,
+        managed_credentials: Optional[ManagedCredentials] = None,
         **kwargs: Any,
     ) -> None:
         self.logger = logging.getLogger(f"airbyte.{self.name}")
@@ -250,8 +256,23 @@ class ConcurrentDeclarativeSource(Source):
         self._should_normalize = normalize_manifest
         self._should_migrate = migrate_manifest
         self._declarative_component_schema = get_declarative_component_schema()
+
+        # A missing trusted descriptor must never turn a managed login into a stock one.
+        def contains_placeholder(value: Any) -> bool:
+            if isinstance(value, Mapping):
+                return any(contains_placeholder(child) for child in value.values())
+            if isinstance(value, (list, tuple)):
+                return any(contains_placeholder(child) for child in value)
+            return isinstance(value, str) and value == MANAGED_CREDENTIAL_PLACEHOLDER
+
+        if managed_credentials is None and contains_placeholder(config):
+            reject("A managed source configuration requires a trusted operation descriptor.")
         # If custom components are needed, locate and/or register them.
-        self.components_module: ModuleType | None = get_registered_components_module(config=config)
+        self.components_module: ModuleType | None = (
+            None
+            if managed_credentials is not None
+            else get_registered_components_module(config=config)
+        )
         # set additional attributes
         self._debug = debug
         self._emit_connector_builder_messages = emit_connector_builder_messages
@@ -276,6 +297,10 @@ class ConcurrentDeclarativeSource(Source):
         self._validate_source()
         # apply additional post-processing to the manifest
         self._post_process_manifest()
+        if managed_credentials is not None:
+            self._constructor.install_managed_authentication(
+                ManagedAuthPolicy(managed_credentials, self._source_config)
+            )
 
         spec: Optional[Mapping[str, Any]] = self._source_config.get("spec")
         self._spec_component: Optional[Spec] = (

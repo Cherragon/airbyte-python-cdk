@@ -17,11 +17,14 @@ source-declarative-manifest spec
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
+import os
 import pkgutil
 import sys
 import traceback
 from collections.abc import MutableMapping
+from importlib.metadata import version as installed_version
 from pathlib import Path
 from typing import Any, cast
 
@@ -39,6 +42,11 @@ from airbyte_cdk.models import (
     TraceType,
     Type,
 )
+from airbyte_cdk.sources.declarative.auth.managed_auth_policy import reject
+from airbyte_cdk.sources.declarative.auth.managed_oauth import (
+    MANAGED_CREDENTIALS_FILE_ENV,
+    ManagedCredentials,
+)
 from airbyte_cdk.sources.declarative.concurrent_declarative_source import (
     ConcurrentDeclarativeSource,
 )
@@ -49,6 +57,7 @@ from airbyte_cdk.sources.declarative.parsers.custom_code_compiler import (
 from airbyte_cdk.sources.declarative.yaml_declarative_source import YamlDeclarativeSource
 from airbyte_cdk.sources.source import TState
 from airbyte_cdk.utils.datetime_helpers import ab_datetime_now
+from airbyte_cdk.utils.traced_exception import AirbyteTracedException
 from airbyte_cdk.utils.yaml_loader import safe_load_yaml
 
 
@@ -85,16 +94,101 @@ class SourceLocalYaml(YamlDeclarativeSource):
         )
 
 
+MANAGED_MANIFEST_PATH = Path("/airbyte/integration_code/source_declarative_manifest/manifest.yaml")
+
+
 def _is_local_manifest_command(args: list[str]) -> bool:
     # Check for a local manifest.yaml file
     return Path("/airbyte/integration_code/source_declarative_manifest/manifest.yaml").exists()
 
 
 def handle_command(args: list[str]) -> None:
-    if _is_local_manifest_command(args):
+    # SPEC must never access credentials. Only the managed SDM branch has the trusted
+    # descriptor environment variable; the ordinary connector path remains unchanged.
+    if args and args[0] != "spec" and os.environ.get(MANAGED_CREDENTIALS_FILE_ENV):
+        try:
+            credentials = ManagedCredentials.from_environment()
+            assert credentials is not None
+            source = _get_managed_source(args, credentials)
+        except Exception as error:
+            message = (
+                error.message
+                if isinstance(error, AirbyteTracedException)
+                else "Managed connector initialization failed."
+            )
+            print(
+                orjson.dumps(
+                    AirbyteMessageSerializer.dump(
+                        AirbyteMessage(
+                            type=Type.TRACE,
+                            trace=AirbyteTraceMessage(
+                                type=TraceType.ERROR,
+                                emitted_at=ab_datetime_now().to_epoch_millis(),
+                                error=AirbyteErrorTraceMessage(message=message),
+                            ),
+                        )
+                    )
+                ).decode()
+            )
+            raise SystemExit(1) from None
+        launch(source=source, args=args)
+    elif _is_local_manifest_command(args):
         handle_local_manifest_command(args)
     else:
         handle_remote_manifest_command(args)
+
+
+def _get_managed_source(
+    args: list[str], credentials: ManagedCredentials
+) -> ConcurrentDeclarativeSource:
+    scope = credentials.scope
+    if scope is None or args[0].upper() != scope.operation:
+        reject("The managed operation scope does not match the connector command.")
+    assert scope is not None
+    if ab_datetime_now() >= credentials.expires_at:
+        reject("The managed operation capability has expired.")
+    from packaging.version import Version
+
+    version = Version(installed_version("airbyte-cdk"))
+    if (
+        version.is_prerelease
+        or version.is_postrelease
+        or version.base_version != scope.runtime_version
+    ):
+        reject("The installed CDK version differs from the approved runtime release.")
+    # Read once from the exact read-only volume mounted by the workload launcher.
+    # Do not accept caller-supplied manifest/component files in managed mode.
+    path = MANAGED_MANIFEST_PATH
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        reject("The approved connector manifest is missing.")
+    if hashlib.sha256(raw).hexdigest() != scope.manifest_sha256:
+        reject("The mounted connector manifest digest differs from its approved release.")
+    parsed = AirbyteEntrypoint.parse_args(args)
+    if getattr(parsed, "manifest_path", None) or getattr(parsed, "components_path", None):
+        reject("Managed connectors cannot substitute a manifest or custom components.")
+    config, catalog, state = _parse_inputs_into_config_catalog_state(parsed)
+    if config and any(
+        key in config
+        for key in (
+            "__injected_declarative_manifest",
+            "__injected_components_py",
+            "__injected_components_py_checksums",
+        )
+    ):
+        reject("Managed published connectors cannot use injected manifests or custom code.")
+    manifest = safe_load_yaml(raw.decode("utf-8"))
+    if not isinstance(manifest, dict):
+        reject("The approved manifest is not a mapping.")
+    return ConcurrentDeclarativeSource(
+        config=config,
+        catalog=catalog,
+        state=state,
+        source_config=manifest,
+        managed_credentials=credentials,
+        custom_components_trusted=False,
+    )
 
 
 def _get_local_yaml_source(args: list[str]) -> SourceLocalYaml:

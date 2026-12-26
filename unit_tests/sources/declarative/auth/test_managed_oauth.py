@@ -24,10 +24,12 @@ from freezegun import freeze_time
 
 from airbyte_cdk.models import FailureType
 from airbyte_cdk.sources.declarative.auth import managed_oauth
+from airbyte_cdk.sources.declarative.auth.managed_auth_policy import ManagedAuthPolicy
 from airbyte_cdk.sources.declarative.auth.managed_oauth import (
     MANAGED_CREDENTIALS_FILE_ENV,
     ManagedCredentials,
     ManagedOauth2Authenticator,
+    ManagedOperation,
 )
 from airbyte_cdk.sources.declarative.auth.oauth import (
     DeclarativeOauth2Authenticator,
@@ -194,7 +196,26 @@ def attempt_document(token_url, /, **changes):
         "allow_http": True,
         **changes,
     }
-    return {"version": 1, "oauth": {k: v for k, v in oauth.items() if v is not ...}}
+    return {
+        "version": 2,
+        "scope": {
+            "operation": "READ",
+            "workload_id": "workload",
+            "airbyte_workspace_id": WORKSPACE,
+            "source_id": TENANT,
+            "definition_id": TENANT,
+            "definition_version_id": ATTEMPT,
+            "runtime_release_id": "release-1",
+            "runtime_version": "7.53.0",
+            "manifest_sha256": "a" * 64,
+            "credential_ref": TENANT,
+            "mode": "token",
+            "authenticators": {
+                "/streams/0/retriever/requester/authenticator": "OAuthAuthenticator"
+            },
+        },
+        "oauth": {k: v for k, v in oauth.items() if v is not ...},
+    }
 
 
 @pytest.fixture
@@ -219,7 +240,7 @@ CONFIG = {
 }
 
 
-def build(config=CONFIG, **changes):
+def build(config=CONFIG, *, managed=True, **changes):
     definition = {
         "type": "OAuthAuthenticator",
         "token_refresh_endpoint": "http://127.0.0.1:1/provider-token",
@@ -229,9 +250,16 @@ def build(config=CONFIG, **changes):
         **changes,
     }
     definition = {name: value for name, value in definition.items() if value is not ...}
-    return ModelToComponentFactory().create_component(
-        OAuthAuthenticatorModel, definition, dict(config)
-    )
+    factory = ModelToComponentFactory()
+    credentials = ManagedCredentials.from_environment() if managed else None
+    if credentials:
+        manifest = {
+            "streams": [
+                {"retriever": {"requester": {"type": "HttpRequester", "authenticator": definition}}}
+            ]
+        }
+        factory.install_managed_authentication(ManagedAuthPolicy(credentials, manifest))
+    return factory.create_component(OAuthAuthenticatorModel, definition, dict(config))
 
 
 REAL_CONFIG = {**CONFIG, "client_secret": "real-secret", "refresh_token": "real-refresh"}
@@ -246,91 +274,47 @@ UPDATER = {
 
 
 class TestSelection:
-    @pytest.mark.parametrize(
-        "changes",
-        [
-            pytest.param({}, id="refresh_token"),
-            pytest.param(UPDATER, id="refresh_token_and_updater"),
-            pytest.param({**UPDATER, "refresh_token": ...}, id="updater_only"),
-            pytest.param({"client_id": ..., "client_secret": ...}, id="no_client_login"),
-        ],
-    )
-    def test_refresh_token_logins_are_managed(self, attempt_file, changes):
-        assert isinstance(build(**changes), ManagedOauth2Authenticator)
+    def test_explicit_approval_is_required(self, attempt_file):
+        assert isinstance(build(), ManagedOauth2Authenticator)
+        assert type(build(managed=False)) is DeclarativeOauth2Authenticator
+        assert isinstance(build(REAL_CONFIG), ManagedOauth2Authenticator)
 
     @pytest.mark.parametrize(
         "changes",
         [
-            pytest.param(
-                {"refresh_token": ..., "grant_type": "client_credentials"}, id="client_credentials"
-            ),
-            pytest.param(
-                {
-                    "use_profile_assertion": True,
-                    "profile_assertion": {
-                        "type": "JwtAuthenticator",
-                        "secret_key": "key",
-                        "algorithm": "HS256",
-                    },
-                },
-                id="profile_assertion",
-            ),
+            UPDATER,
+            {"refresh_token": ..., "grant_type": "client_credentials"},
+            {"access_token_value": "saved"},
         ],
     )
-    def test_other_logins_keep_their_own_authenticator(self, attempt_file, changes):
-        assert type(build(**changes)) is DeclarativeOauth2Authenticator
+    def test_unsupported_grants_are_refused(self, attempt_file, changes):
+        with pytest.raises(AirbyteTracedException):
+            build(**changes)
 
-    @pytest.mark.parametrize("changes", [{}, UPDATER], ids=["refresh_token", "updater"])
-    def test_a_login_with_real_values_keeps_its_own_authenticator(self, attempt_file, changes):
-        expected = (
-            DeclarativeSingleUseRefreshTokenOauth2Authenticator
-            if changes
-            else DeclarativeOauth2Authenticator
+    def test_ordinary_updater_is_unchanged(self, attempt_file):
+        assert (
+            type(build(REAL_CONFIG, managed=False, **UPDATER))
+            is DeclarativeSingleUseRefreshTokenOauth2Authenticator
         )
-        assert type(build(REAL_CONFIG, **changes)) is expected
 
-    @pytest.mark.parametrize("field", ["client_id", "client_secret", "refresh_token"])
-    @pytest.mark.parametrize(
-        "build_login", [build, lambda config: build_custom(HeaderAuthenticator, config)]
-    )
-    def test_a_placeholder_in_any_secret_is_managed(
-        self, service, attempt_file, field, build_login
-    ):
-        config = {**REAL_CONFIG, field: MANAGED_CREDENTIAL_PLACEHOLDER}
-        assert build_login(config).get_access_token() == "token-1"
-        assert [request.path for request in service.requests] == ["/v1/credentials/token"]
+    def test_invalid_scope_and_duplicate_json_keys_fail_closed(self, attempt_file, service):
+        doc = attempt_document(service.token_url)
+        doc["scope"]["operation"] = "SPEC"
+        attempt_file.write_text(json.dumps(doc))
+        with pytest.raises(AirbyteTracedException):
+            ManagedCredentials.from_environment()
+        attempt_file.write_text('{"version":2,"version":2}')
+        with pytest.raises(AirbyteTracedException):
+            ManagedCredentials.from_environment()
 
-    def test_values_are_interpolated_with_parameters(self, attempt_file):
-        login = {
-            "refresh_token": "{{ config[parameters['key']] }}",
-            "$parameters": {"key": "saved"},
-        }
-        config = {**REAL_CONFIG, "saved": MANAGED_CREDENTIAL_PLACEHOLDER}
-        assert isinstance(build(config, **login), ManagedOauth2Authenticator)
-        config["saved"] = "real"
-        assert type(build(config, **login)) is DeclarativeOauth2Authenticator
-
-    @pytest.mark.parametrize("path", [["login", "refresh"], None])
-    def test_an_updater_reads_its_refresh_token_from_the_config(self, attempt_file, path):
-        updater = {"refresh_token_config_path": path} if path else {}
-        group, name = path or ["credentials", "refresh_token"]
-        login = {"refresh_token": ..., "refresh_token_updater": updater}
-        config = {**REAL_CONFIG, group: {name: MANAGED_CREDENTIAL_PLACEHOLDER}}
-        assert isinstance(build(config, **login), ManagedOauth2Authenticator)
-
-    def test_a_login_with_missing_values_is_not_managed(self, attempt_file):
-        """An unselected login is built too, and its part of the config can be absent."""
-        assert type(build({"api_key": "key"})) is DeclarativeOauth2Authenticator
-
-    @pytest.mark.parametrize("custom", [False, True])
-    def test_two_logins_in_one_manifest(self, service, provider, attempt_file, custom):
+    def test_two_logins_in_one_manifest(self, service, provider, attempt_file):
         """Only the login that holds the placeholder may get the managed account's token."""
         provider.answer((200, {"access_token": "provider-token", "expires_in": 3600}))
         config = {
             "mail": {"id": "id", "secret": "secret", "token": MANAGED_CREDENTIAL_PLACEHOLDER},
             "ads": {"id": "ads-id", "secret": "ads-secret", "token": "ads-refresh"},
         }
-        prefix = "" if custom else "Bearer "
+        prefix = "Bearer "
         service.accepted = {f"{prefix}token-1", f"{prefix}provider-token"}
 
         def stream(name):
@@ -341,8 +325,6 @@ class TestSelection:
                 "client_secret": f"{{{{ config['{name}']['secret'] }}}}",
                 "refresh_token": f"{{{{ config['{name}']['token'] }}}}",
             }
-            if custom:
-                login.update(type="CustomAuthenticator", class_name=f"{__name__}.PlainHeader")
             return {
                 "type": "DeclarativeStream",
                 "name": name,
@@ -376,7 +358,11 @@ class TestSelection:
         for name in ("mail", "ads"):
             catalog.with_stream(ConfiguredAirbyteStreamBuilder().with_name(name))
         source = ConcurrentDeclarativeSource(
-            catalog=catalog.build(), config=config, state=None, source_config=manifest
+            catalog=catalog.build(),
+            config=config,
+            state=None,
+            source_config=manifest,
+            managed_credentials=ManagedCredentials.from_environment(),
         )
         output = read(source, config, catalog.build())
 
@@ -387,7 +373,7 @@ class TestSelection:
         (request,) = provider.requests
         assert dict(parse_qsl(request.body))["refresh_token"] == "ads-refresh"
 
-    @pytest.mark.parametrize("environment", ["unset", "empty", "missing_file"])
+    @pytest.mark.parametrize("environment", ["unset", "empty"])
     @pytest.mark.parametrize(
         "changes, expected",
         [
@@ -426,6 +412,7 @@ class TestAttemptFile:
             client_secret=SECRET,
             expires_at=ab_datetime_parse("2030-01-01T00:00:00Z"),
             ca_file=str(ca_file),
+            scope=ManagedOperation.from_document(attempt_document(service.token_url)["scope"]),
         )
 
     def test_secret_is_not_in_the_representation(self, attempt_file):
@@ -446,7 +433,7 @@ class TestAttemptFile:
         attempt_file.write_bytes(content)
         self.assert_rejected()
 
-    @pytest.mark.parametrize("version", [0, 2, "1", 1.0, True, None])
+    @pytest.mark.parametrize("version", [0, 1, 3, "2", 2.0, True, None])
     def test_unknown_versions_fail(self, attempt_file, service, version):
         document = {**attempt_document(service.token_url), "version": version}
         attempt_file.write_text(json.dumps(document))
@@ -534,10 +521,8 @@ class TestRequest:
 
     def test_ignores_the_manifest_and_saved_tokens(self, service, attempt_file):
         authenticator = build(
-            **UPDATER,
             access_token_name="custom_token",
             expires_in_name="custom_expiry",
-            grant_type="custom_grant",
             scopes=["everything"],
             refresh_request_body={"extra": "field"},
             refresh_request_headers={"Authorization": "Basic manifest", "X-Extra": "1"},
@@ -550,7 +535,7 @@ class TestRequest:
         assert "?" not in request.path
 
     def test_never_emits_a_config_message(self, service, attempt_file, capsys):
-        build(**UPDATER).get_auth_header()
+        build().get_auth_header()
         assert "CONNECTOR_CONFIG" not in capsys.readouterr().out
 
     def test_a_netrc_login_is_not_sent(self, service, authenticator, tmp_path, monkeypatch):
@@ -625,13 +610,13 @@ class TestTokenLifetime:
 class TestAccessDeadline:
     """The attempt file gives access until 2030-01-01."""
 
-    @pytest.mark.parametrize("build_login", [build, lambda: build_custom(HeaderAuthenticator)])
+    @pytest.mark.parametrize("build_login", [build])
     def test_no_token_is_requested_after_it(self, service, attempt_file, build_login):
         with freeze_time("2030-01-01T00:00:00Z"):
             self.assert_ended(build_login())
         assert service.requests == []
 
-    @pytest.mark.parametrize("build_login", [build, lambda: build_custom(HeaderAuthenticator)])
+    @pytest.mark.parametrize("build_login", [build])
     def test_a_cached_token_is_not_used_after_it(self, service, attempt_file, build_login):
         authenticator = build_login()
         with freeze_time("2029-12-31T23:59:50Z"):
@@ -669,6 +654,7 @@ class TestAccessDeadline:
     def test_late_success_is_not_returned_or_cached(self, service, authenticator, monkeypatch):
         post = requests.post
         with freeze_time("2029-12-31T23:59:59Z") as frozen:
+
             def delayed_post(*args, **kwargs):
                 assert sum(kwargs["timeout"]) <= 1
                 response = post(*args, **kwargs)
@@ -907,62 +893,29 @@ def build_custom(authenticator_class, config=CONFIG, **changes):
 
 
 class TestCustomAuthenticators:
-    def test_the_connector_class_stays_in_use(self, service, attempt_file):
-        authenticator = build_custom(HeaderAuthenticator)
-        assert isinstance(authenticator, HeaderAuthenticator)
-        assert authenticator.get_auth_header() == {"x-access-token": "token-1"}
-
-    @pytest.mark.parametrize("expiry", ["2020-01-01T00:00:00Z", "2099-01-01T00:00:00Z"])
-    def test_a_token_saved_in_the_config_is_not_used(
-        self, service, attempt_file, monkeypatch, capsys, expiry
-    ):
-        monkeypatch.setitem(CONFIG, "token_expiry_date", expiry)
-        authenticator = build_custom(ConfigAuthenticator)
-        assert authenticator.get_auth_header() == {"Authorization": "Bearer token-1"}
-        assert authenticator.access_token == "token-1"
-        authenticator.refresh_and_set_access_token()
-        assert authenticator.config == CONFIG
-        assert "CONNECTOR_CONFIG" not in capsys.readouterr().out
-
-    def test_shares_the_token_with_standard_logins(self, service, attempt_file):
-        service.answer(token("token-1"), token("token-2"))
-        custom, standard = build_custom(HeaderAuthenticator), build()
-        assert custom.get_access_token() == standard.get_access_token() == "token-1"
-
-        # Amazon Seller Partner marks its token as expired when the API says so.
-        custom.set_token_expiry_date(ab_datetime_now() - timedelta(seconds=1))
-        assert custom.token_has_expired()
-        assert custom.get_access_token() == standard.get_access_token() == "token-2"
-        assert len(service.requests) == 2
-
-    @pytest.mark.parametrize(
-        "changes",
-        [
-            {"refresh_token": ..., "grant_type": "client_credentials"},
-            {
-                "use_profile_assertion": True,
-                "profile_assertion": {
-                    "type": "JwtAuthenticator",
-                    "secret_key": "key",
-                    "algorithm": "HS256",
-                },
-            },
-        ],
-        ids=["client_credentials", "profile_assertion"],
-    )
-    def test_other_logins_are_unchanged(self, attempt_file, changes):
-        assert type(build_custom(HeaderAuthenticator, **changes)) is HeaderAuthenticator
-
-    def test_a_login_with_real_values_keeps_its_own_authenticator(self, attempt_file):
+    def test_custom_component_remains_stock_without_managed_policy(self, attempt_file):
         assert type(build_custom(HeaderAuthenticator, REAL_CONFIG)) is HeaderAuthenticator
 
-    def test_without_an_attempt_file_nothing_changes(self):
-        assert type(build_custom(HeaderAuthenticator)) is HeaderAuthenticator
-
-    def test_a_bad_attempt_file_never_falls_back(self, attempt_file):
-        attempt_file.write_text("{")
-        with pytest.raises(AirbyteTracedException, match="managed credentials supplied"):
-            build_custom(HeaderAuthenticator)
+    def test_custom_component_refused_when_managed(self, attempt_file):
+        with pytest.raises(AirbyteTracedException):
+            ManagedAuthPolicy(
+                ManagedCredentials.from_environment(),
+                {
+                    "streams": [
+                        {
+                            "retriever": {
+                                "requester": {
+                                    "type": "HttpRequester",
+                                    "authenticator": {
+                                        "type": "CustomAuthenticator",
+                                        "class_name": f"{__name__}.HeaderAuthenticator",
+                                    },
+                                }
+                            }
+                        }
+                    ]
+                },
+            )
 
 
 class TestRejectedToken:
@@ -1005,12 +958,135 @@ class TestRejectedToken:
         assert service.api_requests == ["Bearer token-1", "Bearer token-2"]
         assert len(service.requests) == 2 and clock.waits == []
 
-    def test_custom_authenticators_are_covered(self, service, attempt_file, clock):
+    def test_explicit_oauth_authenticators_are_covered(self, service, attempt_file, clock):
         service.answer(token("token-1"), token("token-2"))
-        service.accepted = {"token-2"}
-        assert self.send(service, build_custom(HeaderAuthenticator)).status_code == 200
-        assert service.api_requests == ["token-1", "token-2"]
+        service.accepted = {"Bearer token-2"}
+        assert self.send(service, build()).status_code == 200
+        assert service.api_requests == ["Bearer token-1", "Bearer token-2"]
         assert len(service.requests) == 2
+
+    @pytest.mark.parametrize(
+        "kind, definition, prefix",
+        [
+            ("BearerAuthenticator", {"api_token": "{{ config['token'] }}"}, "Bearer "),
+            (
+                "ApiKeyAuthenticator",
+                {
+                    "api_token": "Key {{ config['token'] }}",
+                    "inject_into": {
+                        "type": "RequestOption",
+                        "inject_into": "header",
+                        "field_name": "x-access-token",
+                    },
+                },
+                "Key ",
+            ),
+            (
+                "SessionTokenAuthenticator",
+                {"request_authentication": {"type": "Bearer"}},
+                "Bearer ",
+            ),
+            (
+                "SessionTokenAuthenticator",
+                {
+                    "request_authentication": {
+                        "type": "ApiKey",
+                        "inject_into": {
+                            "type": "RequestOption",
+                            "inject_into": "header",
+                            "field_name": "x-access-token",
+                        },
+                        "api_token": "Token {{ session_token }}",
+                    }
+                },
+                "Token ",
+            ),
+        ],
+    )
+    def test_supported_token_shapes_rotate_without_provider_login(
+        self, service, provider, attempt_file, kind, definition, prefix
+    ):
+        from airbyte_cdk.sources.declarative.models import declarative_component_schema as models
+
+        if kind == "SessionTokenAuthenticator":
+            definition = {
+                **definition,
+                "session_token_path": ["access_token"],
+                "login_requester": {
+                    "type": "HttpRequester",
+                    "url_base": provider.url,
+                    "path": "/login",
+                    "http_method": "POST",
+                },
+            }
+        definition = {"type": kind, **definition}
+        doc = attempt_document(service.token_url)
+        doc["scope"]["authenticators"]["/streams/0/retriever/requester/authenticator"] = kind
+        attempt_file.write_text(json.dumps(doc))
+        factory = ModelToComponentFactory()
+        factory.install_managed_authentication(
+            ManagedAuthPolicy(
+                ManagedCredentials.from_environment(),
+                {
+                    "streams": [
+                        {
+                            "retriever": {
+                                "requester": {"type": "HttpRequester", "authenticator": definition}
+                            }
+                        }
+                    ]
+                },
+            )
+        )
+        auth = factory.create_component(
+            getattr(models, kind), definition, {"token": MANAGED_CREDENTIAL_PLACEHOLDER}
+        )
+        service.answer(token("token-1"), token("token-2"))
+        service.accepted = {prefix + "token-2"}
+        assert self.send(service, auth).status_code == 200
+        assert service.api_requests == [prefix + "token-1", prefix + "token-2"]
+        assert len(service.requests) == 2
+        assert provider.requests == []
+
+    def test_partial_approval_of_identical_components_refused(self, attempt_file):
+        definition = {
+            "type": "OAuthAuthenticator",
+            "refresh_token": "{{ config['refresh_token'] }}",
+        }
+        stream = {
+            "retriever": {"requester": {"type": "HttpRequester", "authenticator": definition}}
+        }
+        with pytest.raises(AirbyteTracedException):
+            ManagedAuthPolicy(ManagedCredentials.from_environment(), {"streams": [stream, stream]})
+
+    def test_query_key_injection_is_refused(self, attempt_file, service):
+        doc = attempt_document(service.token_url)
+        doc["scope"]["authenticators"]["/streams/0/retriever/requester/authenticator"] = (
+            "ApiKeyAuthenticator"
+        )
+        attempt_file.write_text(json.dumps(doc))
+        definition = {
+            "type": "ApiKeyAuthenticator",
+            "api_token": "{{ config['token'] }}",
+            "inject_into": {
+                "type": "RequestOption",
+                "inject_into": "request_parameter",
+                "field_name": "token",
+            },
+        }
+        with pytest.raises(AirbyteTracedException):
+            ManagedAuthPolicy(
+                ManagedCredentials.from_environment(),
+                {
+                    "streams": [
+                        {
+                            "retriever": {
+                                "requester": {"type": "HttpRequester", "authenticator": definition}
+                            }
+                        }
+                    ]
+                },
+            )
 
     def test_a_second_rejection_is_the_connectors_own_error(self, service, authenticator, clock):
         service.answer(token("token-1"), token("token-2"), token("token-3"))
@@ -1048,8 +1124,8 @@ class TestRejectedToken:
 
     def test_streams_replace_a_rejected_token_once(self, service, attempt_file, clock):
         service.answer(token("token-1"), token("token-2"), token("token-3"))
-        service.accepted = {"token-2"}
-        streams = [build_custom(HeaderAuthenticator) for _ in range(8)]
+        service.accepted = {"Bearer token-2"}
+        streams = [build() for _ in range(8)]
         streams[0].get_access_token()
         barrier = threading.Barrier(len(streams))
         sent_with_old_token = []
@@ -1088,7 +1164,7 @@ class TestRejectedToken:
         assert len(service.requests) == 1
 
     def test_unmanaged_logins_still_fail_at_once(self, service, provider, attempt_file):
-        authenticator = build(REAL_CONFIG, token_refresh_endpoint=provider.token_url)
+        authenticator = build(REAL_CONFIG, managed=False, token_refresh_endpoint=provider.token_url)
         with pytest.raises(AirbyteTracedException, match="Unauthorized") as error:
             self.send(service, authenticator)
         assert error.value.failure_type == FailureType.config_error
@@ -1099,7 +1175,7 @@ class TestRejectedToken:
         refresh = ErrorResolution(
             ResponseAction.REFRESH_TOKEN_THEN_RETRY, FailureType.transient_error, "expired"
         )
-        authenticator = build(REAL_CONFIG, token_refresh_endpoint=provider.token_url)
+        authenticator = build(REAL_CONFIG, managed=False, token_refresh_endpoint=provider.token_url)
         with pytest.raises(AirbyteTracedException, match="Refreshed OAuth access token") as error:
             self.send(service, authenticator, {401: refresh})
         assert error.value.failure_type == FailureType.config_error
@@ -1152,7 +1228,8 @@ class TestPlaceholder:
         self, service, attempt_file, monkeypatch
     ):
         attempt_file.unlink()
-        self.assert_refused(build(token_refresh_endpoint=service.token_url), service)
+        with pytest.raises(AirbyteTracedException):
+            build(token_refresh_endpoint=service.token_url)
 
     @pytest.mark.parametrize("field", ["client_id", "client_secret", "refresh_token"])
     def test_python_connectors_are_covered(self, service, field):
@@ -1248,3 +1325,112 @@ def assert_failure(authenticator, failure_type=None):
         authenticator.get_access_token()
     assert failure_type in (None, error.value.failure_type)
     return error.value
+
+
+@pytest.mark.parametrize("operation", ["CHECK", "DISCOVER", "READ"])
+def test_managed_sdm_uses_exact_manifest_and_operation(
+    service, provider, attempt_file, tmp_path, monkeypatch, operation
+):
+    import hashlib
+
+    from airbyte_cdk.cli.source_declarative_manifest import _run
+    from airbyte_cdk.models import ConfiguredAirbyteCatalogSerializer
+
+    manifest = {
+        "version": "7.0.0",
+        "type": "DeclarativeSource",
+        "check": {"type": "CheckStream", "stream_names": ["records"]},
+        "streams": [
+            {
+                "type": "DeclarativeStream",
+                "name": "records",
+                "schema_loader": {
+                    "type": "InlineSchemaLoader",
+                    "schema": {"type": "object", "properties": {"id": {"type": "integer"}}},
+                },
+                "retriever": {
+                    "type": "SimpleRetriever",
+                    "requester": {
+                        "type": "HttpRequester",
+                        "url_base": service.url,
+                        "path": "/records",
+                        "authenticator": {
+                            "type": "SessionTokenAuthenticator",
+                            "login_requester": {
+                                "type": "HttpRequester",
+                                "url_base": provider.url,
+                                "path": "/login",
+                                "http_method": "POST",
+                            },
+                            "session_token_path": ["access_token"],
+                            "request_authentication": {"type": "Bearer"},
+                        },
+                    },
+                    "record_selector": {
+                        "type": "RecordSelector",
+                        "extractor": {"type": "DpathExtractor", "field_path": ["items"]},
+                    },
+                },
+            }
+        ],
+        "spec": {"type": "Spec", "connection_specification": {"type": "object"}},
+    }
+    path = tmp_path / "manifest.yaml"
+    path.write_text(json.dumps(manifest))
+    monkeypatch.setattr(_run, "MANAGED_MANIFEST_PATH", path)
+    monkeypatch.setattr(_run, "installed_version", lambda _: "7.53.0+fixture")
+    doc = attempt_document(service.token_url)
+    doc["scope"].update(
+        operation=operation, manifest_sha256=hashlib.sha256(path.read_bytes()).hexdigest()
+    )
+    doc["scope"]["authenticators"]["/streams/0/retriever/requester/authenticator"] = (
+        "SessionTokenAuthenticator"
+    )
+    attempt_file.write_text(json.dumps(doc))
+    config_path = tmp_path / "config.json"
+    config_path.write_text("{}")
+    args = [operation.lower(), "--config", str(config_path)]
+    catalog = (
+        CatalogBuilder().with_stream(ConfiguredAirbyteStreamBuilder().with_name("records")).build()
+    )
+    if operation == "READ":
+        catalog_path = tmp_path / "catalog.json"
+        catalog_path.write_text(json.dumps(ConfiguredAirbyteCatalogSerializer.dump(catalog)))
+        args += ["--catalog", str(catalog_path)]
+    source = _run._get_managed_source(args, ManagedCredentials.from_environment())
+    service.accepted = {"Bearer token-1"}
+    logger = logging.getLogger("managed-fixture")
+    if operation == "CHECK":
+        assert source.check(logger, {}).status.value == "SUCCEEDED"
+    elif operation == "DISCOVER":
+        assert [stream.name for stream in source.discover(logger, {}).streams] == ["records"]
+        assert service.requests == []
+    else:
+        output = read(source, {}, catalog)
+        assert not output.errors
+        assert [record.record.data for record in output.records] == [{"id": 1}]
+    assert not provider.requests
+    path.write_text("{}")
+    with pytest.raises(AirbyteTracedException):
+        _run._get_managed_source(args, ManagedCredentials.from_environment())
+
+
+def test_spec_never_opens_managed_descriptor(attempt_file, monkeypatch):
+    from airbyte_cdk.cli.source_declarative_manifest import _run
+
+    attempt_file.write_text("invalid")
+    called = []
+    monkeypatch.setattr(_run, "_is_local_manifest_command", lambda args: True)
+    monkeypatch.setattr(_run, "handle_local_manifest_command", lambda args: called.append(args))
+    _run.handle_command(["spec"])
+    assert called == [["spec"]]
+
+
+def test_managed_placeholder_without_trusted_operation_is_refused():
+    with pytest.raises(AirbyteTracedException):
+        ConcurrentDeclarativeSource(
+            catalog=None,
+            state=None,
+            config={"credentials": {"token": MANAGED_CREDENTIAL_PLACEHOLDER}},
+            source_config={"version": "7.0.0", "type": "DeclarativeSource", "streams": []},
+        )

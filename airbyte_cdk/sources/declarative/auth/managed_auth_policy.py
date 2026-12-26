@@ -1,0 +1,229 @@
+#
+# Copyright (c) 2026 Airbyte, Inc., all rights reserved.
+#
+"""Resolve deployment-owned authenticator approvals against the effective manifest.
+
+References are resolved by the ordinary CDK before this policy is compiled. Authorization uses
+JSON Pointer locations, not names, user configuration, or a secret placeholder. The factory sees
+Pydantic models (including copies used by parent streams), so compile paths to exact model
+fingerprints and reject ambiguous partial approval of identical components.
+"""
+
+import re
+from dataclasses import dataclass
+from typing import Any, Dict, Mapping, Optional, Set, Type
+
+import requests
+from pydantic.v1 import BaseModel
+
+from airbyte_cdk.models import FailureType
+from airbyte_cdk.sources.declarative.auth.managed_oauth import (
+    ManagedCredentials,
+    ManagedOauth2Authenticator,
+)
+from airbyte_cdk.sources.declarative.auth.token import ApiKeyAuthenticator, BearerAuthenticator
+from airbyte_cdk.sources.declarative.auth.token_provider import TokenProvider
+from airbyte_cdk.sources.declarative.interpolation.interpolated_string import InterpolatedString
+from airbyte_cdk.sources.declarative.models.declarative_component_schema import (
+    ApiKeyAuthenticator as ApiKeyModel,
+)
+from airbyte_cdk.sources.declarative.models.declarative_component_schema import (
+    BearerAuthenticator as BearerModel,
+)
+from airbyte_cdk.sources.declarative.models.declarative_component_schema import (
+    OAuthAuthenticator as OAuthModel,
+)
+from airbyte_cdk.sources.declarative.models.declarative_component_schema import (
+    SessionTokenAuthenticator as SessionModel,
+)
+from airbyte_cdk.sources.declarative.requesters.request_option import RequestOptionType
+from airbyte_cdk.utils.traced_exception import AirbyteTracedException
+
+_MODELS: Dict[str, Type[BaseModel]] = {
+    "OAuthAuthenticator": OAuthModel,
+    "SessionTokenAuthenticator": SessionModel,
+    "BearerAuthenticator": BearerModel,
+    "ApiKeyAuthenticator": ApiKeyModel,
+}
+
+
+def reject(message: str) -> None:
+    raise AirbyteTracedException(
+        message="This managed connector release cannot use the approved credential.",
+        internal_message=message,
+        failure_type=FailureType.config_error,
+    )
+
+
+def fingerprint(model: BaseModel) -> str:
+    return model.json(by_alias=True, sort_keys=True, separators=(",", ":"))
+
+
+def _escape(part: Any) -> str:
+    return str(part).replace("~", "~0").replace("/", "~1")
+
+
+class ManagedAuthPolicy:
+    def __init__(self, credentials: ManagedCredentials, manifest: Mapping[str, Any]) -> None:
+        if credentials.scope is None:
+            reject("Missing managed operation scope.")
+        assert credentials.scope is not None
+        approved = dict(credentials.scope.authenticators)
+        occurrences: Dict[str, Set[str]] = {}
+        selected: Dict[str, str] = {}
+
+        def walk(node: Any, path: str, parent_type: Optional[str] = None) -> None:
+            if isinstance(node, dict):
+                kind = node.get("type")
+                if isinstance(kind, str) and (
+                    kind.startswith("Custom") or kind == "DynamicDeclarativeStream"
+                ):
+                    reject(
+                        "Custom components and dynamically generated streams are not approved for managed credentials."
+                    )
+                if path in approved:
+                    if (
+                        parent_type != "HttpRequester"
+                        or kind != approved[path]
+                        or kind not in _MODELS
+                    ):
+                        reject(
+                            "An approved authenticator path does not resolve to a supported requester authenticator."
+                        )
+                    model = _MODELS[kind].parse_obj(node)
+                    self._validate_model(model)
+                    selected[path] = fingerprint(model)
+                if isinstance(kind, str) and kind in _MODELS:
+                    key = fingerprint(_MODELS[kind].parse_obj(node))
+                    occurrences.setdefault(key, set()).add(path)
+                for key, child in node.items():
+                    # Parameters are data, not executable components. Definitions were expanded
+                    # by the reference resolver and are not executed directly.
+                    if key not in ("$parameters", "definitions"):
+                        walk(
+                            child,
+                            path + "/" + _escape(key),
+                            kind if isinstance(kind, str) else None,
+                        )
+            elif isinstance(node, list):
+                for i, child in enumerate(node):
+                    walk(child, path + "/" + str(i), parent_type)
+
+        if manifest.get("dynamic_streams"):
+            reject("Dynamic streams require a separately qualified managed runtime.")
+        spec = manifest.get("spec") or {}
+        if spec.get("config_transformations") or spec.get("config_migrations"):
+            reject(
+                "Config migrations and transformations are not qualified for managed credentials."
+            )
+        # Include any executable component outside streams in the ambiguity scan, not
+        # just the approved stream paths (such as a check requester or API budget).
+        walk(dict(manifest), "")
+        if selected.keys() != approved.keys():
+            reject(
+                "One or more approved authenticator paths are missing from the resolved manifest."
+            )
+        for key in set(selected.values()):
+            if occurrences[key] != {path for path, identity in selected.items() if identity == key}:
+                reject(
+                    "An authenticator identity is shared by an unapproved component; approve all intended locations or use a distinct release."
+                )
+        self._identities = frozenset(selected.values())
+        self.credentials = credentials
+
+    @staticmethod
+    def _validate_model(model: BaseModel) -> None:
+        if isinstance(model, OAuthModel):
+            if (
+                model.refresh_token_updater
+                or model.profile_assertion
+                or model.use_profile_assertion
+                or not model.refresh_token
+                or model.grant_type != "refresh_token"
+                or model.access_token_value
+            ):
+                reject(
+                    "Only regular OAuth refresh-token authentication is qualified for managed tokens."
+                )
+        elif isinstance(model, BearerModel):
+            if not re.fullmatch(
+                r"""\s*\{\{\s*config(?:\s*\[\s*['"][^'"]+['"]\s*\]|\.[A-Za-z_][A-Za-z0-9_]*)+\s*\}\}\s*""",
+                model.api_token,
+            ):
+                reject("Managed bearer authentication requires a direct token field.")
+        elif isinstance(model, ApiKeyModel):
+            # Only simple direct config lookup with optional literal affixes. Do not reinterpret
+            # arbitrary provider expressions, functions or compound credentials.
+            if not model.api_token or not re.fullmatch(
+                r"""[^{}]*\{\{\s*config(?:\s*\[\s*['"][^'"]+['"]\s*\]|\.[A-Za-z_][A-Za-z0-9_]*)+\s*\}\}[^{}]*""",
+                model.api_token,
+            ):
+                reject(
+                    "Managed API-key authentication requires a direct token field with optional literal affixes."
+                )
+            if model.inject_into is not None and model.inject_into.inject_into.value != "header":
+                reject("Managed API-key authentication currently requires header injection.")
+        elif isinstance(model, SessionModel):
+            auth = model.request_authentication
+            if auth.type != "Bearer":
+                if auth.inject_into.inject_into.value != "header":
+                    reject(
+                        "Managed session-token authentication currently requires bearer or header injection."
+                    )
+                if not re.fullmatch(
+                    r"[^{}]*\{\{\s*session_token\s*\}\}[^{}]*",
+                    auth.api_token or "{{ session_token }}",
+                ):
+                    reject(
+                        "Managed session-token templates must contain exactly one session token and optional literal affixes."
+                    )
+
+    def credentials_for(self, model: BaseModel) -> Optional[ManagedCredentials]:
+        if type(model) in _MODELS.values() and fingerprint(model) in self._identities:
+            return self.credentials
+        return None
+
+
+@dataclass
+class ManagedTokenProvider(TokenProvider):
+    authenticator: ManagedOauth2Authenticator
+
+    def get_token(self) -> str:
+        return self.authenticator.get_access_token()
+
+
+@dataclass
+class ManagedBearerAuthenticator(BearerAuthenticator):
+    def replace_rejected_token(self, request: requests.PreparedRequest) -> None:
+        assert isinstance(self.token_provider, ManagedTokenProvider)
+        self.token_provider.authenticator.replace_rejected_token(request)
+
+
+@dataclass
+class ManagedApiKeyAuthenticator(ApiKeyAuthenticator):
+    """Keep stock header injection, including approved session-token templates."""
+
+    managed: ManagedTokenProvider
+    template: Optional[str] = None
+    template_parameters: Optional[Mapping[str, Any]] = None
+
+    def __post_init__(self, parameters: Mapping[str, Any]) -> None:
+        if self.request_option.inject_into != RequestOptionType.header:
+            reject("Managed API-key token injection must be a header.")
+
+    def replace_rejected_token(self, request: requests.PreparedRequest) -> None:
+        def was_sent(value: str) -> bool:
+            formatted = (
+                InterpolatedString.create(
+                    self.template, parameters=self.template_parameters or {}
+                ).eval(self.config, session_token=value)
+                if self.template
+                else value
+            )
+            options: Dict[str, Any] = {}
+            self.request_option.inject_into_request(options, str(formatted), self.config)
+            return any(
+                request.headers.get(name) == str(expected) for name, expected in options.items()
+            )
+
+        self.managed.authenticator.replace_rejected_value(was_sent)

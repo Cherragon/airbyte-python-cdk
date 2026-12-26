@@ -19,17 +19,13 @@ from typing import Any, ClassVar, Dict, List, Mapping, Optional, Tuple
 from urllib.parse import urlsplit
 from uuid import UUID
 
-import dpath
 import requests
 
 from airbyte_cdk.models import FailureType
 from airbyte_cdk.sources.declarative.auth.declarative_authenticator import DeclarativeAuthenticator
-from airbyte_cdk.sources.declarative.interpolation.interpolated_string import InterpolatedString
 from airbyte_cdk.sources.streams.http.requests_native_auth.abstract_oauth import (
-    MANAGED_CREDENTIAL_PLACEHOLDER,
     AbstractOauth2Authenticator,
 )
-from airbyte_cdk.sources.types import Config
 from airbyte_cdk.utils.airbyte_secrets_utils import add_to_secrets
 from airbyte_cdk.utils.datetime_helpers import AirbyteDateTime, ab_datetime_now
 from airbyte_cdk.utils.traced_exception import AirbyteTracedException
@@ -38,7 +34,7 @@ logger = logging.getLogger("airbyte")
 
 MANAGED_CREDENTIALS_FILE_ENV = "AIRBYTE_MANAGED_CREDENTIALS_FILE"
 
-_SUPPORTED_VERSION = 1
+_SUPPORTED_VERSION = 2
 _CLIENT_SECRET_PATTERN = re.compile(r"[A-Za-z0-9_-]{43}")
 _REQUEST_TIMEOUT_SECONDS = (10, 30)
 _RETRY_BUDGET_SECONDS = 300.0
@@ -54,6 +50,73 @@ _KNOWN_ERROR_CODES = frozenset(
 
 
 @dataclass(frozen=True)
+class ManagedOperation:
+    """Non-secret, platform-owned identity and resolved authenticator approvals."""
+
+    operation: str
+    workload_id: str
+    airbyte_workspace_id: str
+    source_id: Optional[str]
+    definition_id: str
+    definition_version_id: str
+    runtime_release_id: str
+    runtime_version: str
+    manifest_sha256: str
+    credential_ref: str
+    authenticators: Tuple[Tuple[str, str], ...]
+
+    @classmethod
+    def from_document(cls, scope: Any) -> "ManagedOperation":
+        if not isinstance(scope, dict) or scope.get("mode") != "token":
+            raise _invalid_file("its operation scope is missing or invalid")
+        operation = scope.get("operation")
+        if operation not in ("CHECK", "DISCOVER", "READ"):
+            raise _invalid_file("its operation is not supported")
+        source = scope.get("source_id")
+        if source is None and operation != "CHECK":
+            raise _invalid_file("its source identity is missing")
+        version = _required_string(scope, "runtime_version")
+        if not re.fullmatch(r"7\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
+            raise _invalid_file("its runtime version is invalid")
+        digest = _required_string(scope, "manifest_sha256")
+        if not re.fullmatch(r"[a-f0-9]{64}", digest):
+            raise _invalid_file("its manifest digest is invalid")
+        approvals = scope.get("authenticators")
+        supported = {
+            "OAuthAuthenticator",
+            "SessionTokenAuthenticator",
+            "BearerAuthenticator",
+            "ApiKeyAuthenticator",
+        }
+        if (
+            not isinstance(approvals, dict)
+            or not approvals
+            or any(
+                not isinstance(path, str)
+                or not path.startswith("/streams/")
+                or not path.endswith("/authenticator")
+                or not isinstance(kind, str)
+                or kind not in supported
+                for path, kind in approvals.items()
+            )
+        ):
+            raise _invalid_file("its authenticator approvals are missing or invalid")
+        return cls(
+            operation=operation,
+            workload_id=_required_string(scope, "workload_id"),
+            airbyte_workspace_id=_required_uuid(scope, "airbyte_workspace_id"),
+            source_id=_required_uuid(scope, "source_id") if source is not None else None,
+            definition_id=_required_uuid(scope, "definition_id"),
+            definition_version_id=_required_uuid(scope, "definition_version_id"),
+            runtime_release_id=_required_string(scope, "runtime_release_id"),
+            runtime_version=version,
+            manifest_sha256=digest,
+            credential_ref=_required_uuid(scope, "credential_ref"),
+            authenticators=tuple(sorted(approvals.items())),
+        )
+
+
+@dataclass(frozen=True)
 class ManagedCredentials:
     """One job's permission to ask the account service for access tokens."""
 
@@ -65,28 +128,14 @@ class ManagedCredentials:
     expires_at: AirbyteDateTime
     ca_file: Optional[str] = None
 
-    @classmethod
-    def for_login(
-        cls, definition: Mapping[str, Any], config: Config
-    ) -> Optional["ManagedCredentials"]:
-        """The managed credentials to use for a manifest's OAuth login, or None for its own login.
-
-        Only a user's refresh-token login is managed, and only when the platform saved its placeholder
-        in place of one of the login's secrets. The secrets of any other login are in the config, also
-        when a managed login is in the same manifest.
-        """
-        credentials = cls.from_environment()
-        if credentials and _has_managed_secret(definition, config):
-            return credentials
-        return None
+    scope: Optional[ManagedOperation] = None
 
     @classmethod
     def from_environment(cls) -> Optional["ManagedCredentials"]:
         """Read the attempt file, or return None when this job has no managed credential.
 
-        The platform may set the variable for every job, so a missing file means "not managed". A file
-        that exists but cannot be used always fails: falling back would send the job down the
-        provider's own login with a placeholder instead of a secret.
+        The platform sets the variable only for managed jobs. A missing or invalid file is
+        therefore an error, never a signal to use a connector's native login.
         """
         path = os.environ.get(MANAGED_CREDENTIALS_FILE_ENV)
         if not path:
@@ -94,12 +143,19 @@ class ManagedCredentials:
         try:
             with open(path, encoding="utf-8") as file:
                 content = file.read()
-        except FileNotFoundError:
-            return None
         except (OSError, UnicodeDecodeError) as e:
             raise _invalid_file(f"it cannot be read ({type(e).__name__})") from None
         try:
-            document = json.loads(content)
+
+            def unique_object(pairs: Any) -> Dict[str, Any]:
+                result = {}
+                for key, value in pairs:
+                    if key in result:
+                        raise ValueError("duplicate key")
+                    result[key] = value
+                return result
+
+            document = json.loads(content, object_pairs_hook=unique_object)
         except ValueError:
             # The decoder's exception keeps the whole document, which holds the attempt secret.
             raise _invalid_file("it is not valid JSON") from None
@@ -135,27 +191,8 @@ class ManagedCredentials:
             client_secret=client_secret,
             expires_at=_valid_expiry(_required_string(oauth, "expires_at")),
             ca_file=ca_file,
+            scope=ManagedOperation.from_document(document.get("scope")),
         )
-
-
-def _has_managed_secret(definition: Mapping[str, Any], config: Config) -> bool:
-    refresh_token = definition.get("refresh_token")
-    updater = definition.get("refresh_token_updater")
-    if definition.get("use_profile_assertion") or (refresh_token is None and updater is None):
-        return False
-
-    parameters = definition.get("parameters") or {}
-    templates = (refresh_token, definition.get("client_id"), definition.get("client_secret"))
-    values = [
-        InterpolatedString.create(template, parameters=parameters).eval(config)
-        for template in templates
-        if isinstance(template, str)
-    ]
-    if updater is not None:
-        # A login with an updater reads its refresh token from this path and not from the template.
-        path = updater.get("refresh_token_config_path") or ["credentials", "refresh_token"]
-        values.append(dpath.get(config, path, default=None))  # type: ignore[arg-type]  # Reading needs no mutable mapping.
-    return MANAGED_CREDENTIAL_PLACEHOLDER in values
 
 
 def _invalid_file(reason: str) -> AirbyteTracedException:
@@ -274,18 +311,22 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
             )
 
     def replace_rejected_token(self, request: requests.PreparedRequest) -> None:
-        """Get a token other than the one that the API rejected in `request`.
+        self.replace_rejected_value(
+            lambda value: request.headers.get("Authorization") == f"Bearer {value}"
+        )
 
-        The service may return the same token for a while, for example until its own renewal is done.
-        """
+    def replace_rejected_value(self, sent: Any) -> None:
+        """Invalidate the exact rejected token, never an unrelated stream's newer token."""
         with self._token_refresh_lock:
+            self._ensure_access_has_not_ended()
             rejected = self._state.access_token
-            if rejected is None or not any(
-                rejected in str(value) for value in request.headers.values()
-            ):
-                return  # Another stream replaced it while this request was under way.
-            # Invalidate before contacting the authority. Never publish a token that the API
-            # already rejected, even when the authority is unavailable or still returns it.
+            if rejected is None:
+                # Another stream may have failed renewal. Propagate a cached failure or
+                # obtain a fresh token before allowing the HTTP client to retry.
+                self.get_access_token()
+                return
+            if not sent(rejected):
+                return
             self._state.rejected_token = rejected
             self._state.access_token = None
             self._state.expiry_date = ab_datetime_now()
@@ -563,60 +604,3 @@ class ManagedOauth2Authenticator(AbstractOauth2Authenticator, DeclarativeAuthent
 
     def get_grant_type(self) -> str:
         return "client_credentials"
-
-
-class _ManagedTokenMixin(AbstractOauth2Authenticator):
-    """Replaces where an OAuth authenticator gets its token, and nothing else it does."""
-
-    _managed: ClassVar[ManagedOauth2Authenticator]
-
-    def get_access_token(self) -> str:
-        return self._managed.get_access_token()
-
-    @property
-    def access_token(self) -> str:
-        return self._managed.get_access_token()
-
-    @access_token.setter
-    def access_token(self, value: str) -> None:
-        self._managed.access_token = value
-
-    def refresh_and_set_access_token(self) -> None:
-        self._managed.refresh_and_set_access_token()
-
-    def refresh_access_token(self) -> Tuple[str, AirbyteDateTime]:
-        return self._managed.refresh_access_token()
-
-    def replace_rejected_token(self, request: requests.PreparedRequest) -> None:
-        self._managed.replace_rejected_token(request)
-
-    def token_has_expired(self) -> bool:
-        return self._managed.token_has_expired()
-
-    def get_token_expiry_date(self) -> AirbyteDateTime:
-        return self._managed.get_token_expiry_date()
-
-    def set_token_expiry_date(self, value: AirbyteDateTime) -> None:
-        self._managed.set_token_expiry_date(value)
-
-    def get_token_refresh_endpoint(self) -> str:
-        return self._managed.get_token_refresh_endpoint()
-
-
-def use_managed_token(
-    authenticator: AbstractOauth2Authenticator, credentials: ManagedCredentials
-) -> None:
-    """Make a connector's own OAuth authenticator get its token from the account service.
-
-    A connector may subclass an authenticator to send the token in its own way, so its class has to
-    stay in use. The change is made after construction, because constructors write to token fields.
-    """
-    connector_class = type(authenticator)
-    authenticator.__class__ = type(
-        connector_class.__name__,
-        (_ManagedTokenMixin, connector_class),
-        {
-            "__module__": connector_class.__module__,
-            "_managed": ManagedOauth2Authenticator(credentials),
-        },
-    )

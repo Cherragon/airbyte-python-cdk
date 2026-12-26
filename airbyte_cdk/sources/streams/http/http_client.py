@@ -543,6 +543,35 @@ class HttpClient:
             if hasattr(self._session, "auth") and isinstance(self._session.auth, AuthBase):
                 self._session.auth(request)
 
+        # The reserved config placeholder is not a credential. Only managed runtime
+        # requests need this check; ordinary connectors keep their original hot path.
+        if os.environ.get("AIRBYTE_MANAGED_CREDENTIALS_FILE"):
+            import base64
+
+            from airbyte_cdk.sources.streams.http.requests_native_auth.abstract_oauth import (
+                MANAGED_CREDENTIAL_PLACEHOLDER,
+            )
+
+            values = [request.url or "", *request.headers.values()]
+            if isinstance(request.body, (str, bytes)):
+                values.append(request.body)
+            authorization = request.headers.get("Authorization", "")
+            if authorization.startswith("Basic "):
+                try:
+                    values.append(base64.b64decode(authorization[6:], validate=True))
+                except ValueError:
+                    pass
+            marker = MANAGED_CREDENTIAL_PLACEHOLDER
+            if any(
+                marker.encode() in value
+                if isinstance(value, bytes)
+                else marker in urllib.parse.unquote(value)
+                for value in values
+            ):
+                raise AirbyteTracedException(
+                    message="This request uses a managed account without an approved authenticator.",
+                    failure_type=FailureType.config_error,
+                )
         self._logger.debug(
             "Making outbound API request",
             extra={
@@ -611,29 +640,31 @@ class HttpClient:
             )
             self._message_repository.log_message(
                 Level.DEBUG,
-                lambda: _as_auxiliary_request_log(
-                    formatter(response),
-                    title=(
-                        f"Stream '{self._name}' page rejected, retrying with a smaller page size"
-                        if error_resolution.response_action == ResponseAction.REDUCE_PAGE_SIZE
-                        else f"Stream '{self._name}' request window rejected, retrying with a smaller window"
-                    ),
-                    description=(
-                        (
-                            f"Request for stream '{self._name}' whose response asked for a smaller page. The "
-                            f"same page is requested again with a reduced page size, so this request produced "
-                            f"no records."
-                        )
-                        if error_resolution.response_action == ResponseAction.REDUCE_PAGE_SIZE
-                        else (
-                            f"Request for stream '{self._name}' whose response asked for a smaller request "
-                            f"window. The window is split and re-read as smaller children, so this request "
-                            f"produced no records."
-                        )
-                    ),
-                )
-                if log_as_auxiliary
-                else formatter(response),
+                lambda: (
+                    _as_auxiliary_request_log(
+                        formatter(response),
+                        title=(
+                            f"Stream '{self._name}' page rejected, retrying with a smaller page size"
+                            if error_resolution.response_action == ResponseAction.REDUCE_PAGE_SIZE
+                            else f"Stream '{self._name}' request window rejected, retrying with a smaller window"
+                        ),
+                        description=(
+                            (
+                                f"Request for stream '{self._name}' whose response asked for a smaller page. The "
+                                f"same page is requested again with a reduced page size, so this request produced "
+                                f"no records."
+                            )
+                            if error_resolution.response_action == ResponseAction.REDUCE_PAGE_SIZE
+                            else (
+                                f"Request for stream '{self._name}' whose response asked for a smaller request "
+                                f"window. The window is split and re-read as smaller children, so this request "
+                                f"produced no records."
+                            )
+                        ),
+                    )
+                    if log_as_auxiliary
+                    else formatter(response)
+                ),
             )
 
         self._handle_error_resolution(
@@ -786,7 +817,10 @@ class HttpClient:
             if (
                 hasattr(self._session, "auth")
                 and self._session.auth is not None
-                and hasattr(self._session.auth, "refresh_and_set_access_token")
+                and (
+                    isinstance(self._session.auth, TokenReplacingAuthenticator)
+                    or hasattr(self._session.auth, "refresh_and_set_access_token")
+                )
             ):
                 self._token_refresh_outcomes[request] = False
                 try:
