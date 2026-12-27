@@ -26,7 +26,10 @@ from airbyte_cdk.sources.declarative.auth.declarative_authenticator import Decla
 from airbyte_cdk.sources.streams.http.requests_native_auth.abstract_oauth import (
     AbstractOauth2Authenticator,
 )
-from airbyte_cdk.sources.streams.managed_request import ManagedRequestAuthenticator
+from airbyte_cdk.sources.streams.managed_request import (
+    ManagedRequestAuthenticator,
+    access_ends_before_retry,
+)
 from airbyte_cdk.utils.airbyte_secrets_utils import add_to_secrets
 from airbyte_cdk.utils.datetime_helpers import AirbyteDateTime, ab_datetime_now
 from airbyte_cdk.utils.traced_exception import AirbyteTracedException
@@ -46,11 +49,19 @@ _REJECTED_TOKEN_WAITS_SECONDS = (1.0, 2.0, 4.0)
 # The account service issues no new token when a job's access is about to end, and refuses with the
 # same code as for a disconnected account. Its limit is configurable and about a minute.
 _ACCESS_ENDING_SECONDS = 120.0
+_RETRYABLE_CLIENT_ERRORS = frozenset({408, 429})
 _REFUSAL_STATUS_CODES = frozenset({400, 401, 403})
 _REFUSAL_ERROR_CODES = frozenset({"invalid_client", "access_denied"})
 _KNOWN_ERROR_CODES = frozenset(
     {"invalid_request", "invalid_client", "access_denied", "temporarily_unavailable"}
 )
+
+
+class ManagedCredentialsError(AirbyteTracedException):
+    """A managed job that cannot start or go on.
+
+    Its `internal_message` never holds a secret, so it can be reported before secrets are filtered.
+    """
 
 
 @dataclass(frozen=True)
@@ -235,9 +246,9 @@ class ManagedCredentials:
         )
 
 
-def _invalid_file(reason: str) -> AirbyteTracedException:
+def _invalid_file(reason: str) -> ManagedCredentialsError:
     # `reason` never includes a value from the file, because the file holds the attempt secret.
-    return AirbyteTracedException(
+    return ManagedCredentialsError(
         message="The managed credentials supplied to this job are invalid. This is a platform error, not a problem with the connector's settings.",
         internal_message=f"The file named by {MANAGED_CREDENTIALS_FILE_ENV} was rejected: {reason}.",
         failure_type=FailureType.system_error,
@@ -294,8 +305,10 @@ class _RetryableTokenError(Exception):
 class _TokenState:
     """The current token for one attempt, shared by every authenticator in the process."""
 
-    access_token: Optional[str] = None
-    rejected_token: Optional[str] = field(default=None, repr=False)
+    access_token: Optional[str] = field(default=None, repr=False)
+    # The token that the API rejected while the account service still had no newer one.
+    unreplaced_token: Optional[str] = field(default=None, repr=False)
+    unreplaced_until: float = 0.0
     lock: Any = field(default_factory=threading.RLock, repr=False)
     expiry_date: AirbyteDateTime = field(
         default_factory=lambda: AirbyteDateTime.from_datetime(datetime.min)
@@ -347,9 +360,9 @@ class ManagedOauth2Authenticator(
         if self._remaining_access_seconds() <= 0:
             raise self._access_ended()
 
-    def _access_ended(self) -> AirbyteTracedException:
+    def _access_ended(self) -> ManagedCredentialsError:
         # Not a config error, because running the job again gives it new access.
-        return AirbyteTracedException(
+        return ManagedCredentialsError(
             message="This job's access to the connected account has ended. Run the job again.",
             internal_message=f"The managed credentials expire at {self._credentials.expires_at}.",
             failure_type=FailureType.transient_error,
@@ -369,10 +382,15 @@ class ManagedOauth2Authenticator(
         )
 
     def replace_rejected_value(self, sent: Any) -> None:
-        """Invalidate the exact rejected token, never an unrelated stream's newer token."""
+        """Replace the exact rejected token, never an unrelated stream's newer token.
+
+        One endpoint can answer 401 for a reason of its own. The other streams therefore keep the
+        token until there is a newer one, and only the rejected request fails without one.
+        """
         with self._token_refresh_lock:
             self._ensure_access_has_not_ended()
-            rejected = self._state.access_token
+            state = self._state
+            rejected = state.access_token
             if rejected is None:
                 # Another stream may have failed renewal. Propagate a cached failure or
                 # obtain a fresh token before allowing the HTTP client to retry.
@@ -380,17 +398,33 @@ class ManagedOauth2Authenticator(
                 return
             if not sent(rejected):
                 return
-            self._state.rejected_token = rejected
-            self._state.access_token = None
-            self._state.expiry_date = ab_datetime_now()
-            self.refresh_and_set_access_token()
+            if rejected == state.unreplaced_token and time.monotonic() < state.unreplaced_until:
+                raise self._no_newer_token()
+            token, expires_at = self._renew(rejected)
+            if token == rejected:
+                state.unreplaced_token = rejected
+                state.unreplaced_until = time.monotonic() + _FAILURE_REUSE_SECONDS
+                raise self._no_newer_token()
+            self.access_token = token
+            self.set_token_expiry_date(expires_at)
+
+    @staticmethod
+    def _no_newer_token() -> AirbyteTracedException:
+        return AirbyteTracedException(
+            message="The connected account's access token was rejected and no newer one is available yet. Try again later.",
+            internal_message="The account service kept returning the access token that the API rejected.",
+            failure_type=FailureType.transient_error,
+        )
 
     def _reuse_failure(self, failure: AirbyteTracedException) -> None:
-        refused = failure.failure_type == FailureType.config_error
-        self._state.failure = failure
-        self._state.failure_reused_until = (
-            math.inf if refused else time.monotonic() + _FAILURE_REUSE_SECONDS
-        )
+        state = self._state
+        state.failure = failure
+        state.failure_reused_until = time.monotonic() + _FAILURE_REUSE_SECONDS
+        if failure.failure_type == FailureType.config_error:
+            # Refused access is final, also for the streams that still have a token.
+            state.failure_reused_until = math.inf
+            state.access_token = None
+            state.expiry_date = ab_datetime_now()
 
     def refresh_access_token(self) -> Tuple[str, AirbyteDateTime]:
         """Ask the account service for a token. The caller holds the refresh lock.
@@ -399,6 +433,10 @@ class ManagedOauth2Authenticator(
         would otherwise ask again, and wait through its own retries while the service is down. Refused
         access is final for the job. Other failures are reused for a short time.
         """
+        return self._renew()
+
+    def _renew(self, rejected: Optional[str] = None) -> Tuple[str, AirbyteDateTime]:
+        """Get a token, waiting a few seconds for another one than `rejected`."""
         self._ensure_access_has_not_ended()
         state = self._state
         if state.failure and time.monotonic() < state.failure_reused_until:
@@ -409,24 +447,17 @@ class ManagedOauth2Authenticator(
             )
         try:
             deadline = time.monotonic() + _RETRY_BUDGET_SECONDS
-            for wait in (*_REJECTED_TOKEN_WAITS_SECONDS, None):
-                token, expires_at = self._request_token_with_retries(deadline)
-                self._ensure_access_has_not_ended()
-                if token != state.rejected_token:
-                    state.rejected_token = None
+            token, expires_at = self._request_token_with_retries(deadline)
+            for wait in _REJECTED_TOKEN_WAITS_SECONDS:
+                if token != rejected:
                     break
-                if wait is None:
-                    raise AirbyteTracedException(
-                        message="The connected account's access token was rejected and no newer one is available yet. Try again later.",
-                        internal_message="The account service kept returning the access token that the API rejected.",
-                        failure_type=FailureType.transient_error,
-                    )
                 if time.monotonic() + wait >= deadline:
                     raise AirbyteTracedException(
                         message="The account service retry deadline has ended. Try again later.",
                         failure_type=FailureType.transient_error,
                     )
                 self._wait_within_access(wait)
+                token, expires_at = self._request_token_with_retries(deadline)
         except AirbyteTracedException as failure:
             self._reuse_failure(failure)
             raise
@@ -436,11 +467,7 @@ class ManagedOauth2Authenticator(
     def _wait_within_access(self, wait: float) -> None:
         self._ensure_access_has_not_ended()
         if wait >= self._remaining_access_seconds():
-            raise AirbyteTracedException(
-                message="This job's access to the connected account will end before the next retry. Run the job again.",
-                internal_message="Managed credential retry would exceed the operation lease.",
-                failure_type=FailureType.transient_error,
-            )
+            raise access_ends_before_retry()
         time.sleep(wait)
 
     def _request_token_with_retries(self, deadline: float) -> Tuple[str, AirbyteDateTime]:
@@ -507,6 +534,14 @@ class ManagedOauth2Authenticator(
             requests.exceptions.ChunkedEncodingError,
         ) as e:
             raise _RetryableTokenError(f"network error: {type(e).__name__}") from None
+        except (requests.RequestException, OSError) as e:
+            # Such as a CA file that is gone, or content that cannot be decoded. The exception's text
+            # can hold a path, an address or content, so only its type is reported.
+            raise AirbyteTracedException(
+                message="This job could not ask for access to the connected account. This is a platform error, not a problem with the connector's settings.",
+                internal_message=f"Managed access token request failed: {type(e).__name__}",
+                failure_type=FailureType.system_error,
+            ) from None
 
         self._ensure_access_has_not_ended()
         if response.status_code == 200:
@@ -529,7 +564,7 @@ class ManagedOauth2Authenticator(
             )
         # Without the contract's error code, a refusal can come from a proxy in front of the service.
         is_stray_refusal = status in _REFUSAL_STATUS_CODES and code != "invalid_request"
-        if status == 429 or status >= 500 or is_stray_refusal:
+        if status in _RETRYABLE_CLIENT_ERRORS or status >= 500 or is_stray_refusal:
             raise _RetryableTokenError(reason, self._retry_after(response))
         raise self._unexpected_response(reason)
 

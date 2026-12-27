@@ -19,6 +19,7 @@ from pydantic.v1 import BaseModel
 from airbyte_cdk.models import FailureType
 from airbyte_cdk.sources.declarative.auth.managed_oauth import (
     ManagedCredentials,
+    ManagedCredentialsError,
     ManagedOauth2Authenticator,
 )
 from airbyte_cdk.sources.declarative.auth.token import ApiKeyAuthenticator, BearerAuthenticator
@@ -38,7 +39,6 @@ from airbyte_cdk.sources.declarative.models.declarative_component_schema import 
 )
 from airbyte_cdk.sources.declarative.requesters.request_option import RequestOptionType
 from airbyte_cdk.sources.streams.managed_request import ManagedRequestAuthenticator
-from airbyte_cdk.utils.traced_exception import AirbyteTracedException
 
 _MODELS: Dict[str, Type[BaseModel]] = {
     "OAuthAuthenticator": OAuthModel,
@@ -49,7 +49,7 @@ _MODELS: Dict[str, Type[BaseModel]] = {
 
 
 def reject(message: str) -> NoReturn:
-    raise AirbyteTracedException(
+    raise ManagedCredentialsError(
         message="This managed connector release cannot use the approved credential.",
         internal_message=message,
         failure_type=FailureType.config_error,

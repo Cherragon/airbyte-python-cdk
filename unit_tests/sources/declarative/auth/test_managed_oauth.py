@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qsl
 from uuid import UUID
@@ -85,6 +86,7 @@ class AccountService:
         self.requests = []
         self.api_requests = []
         self.accepted = set()
+        self.refused_paths = set()
         self._lock = threading.Lock()
         service = self
 
@@ -106,7 +108,7 @@ class AccountService:
             def do_GET(self):
                 header = self.headers.get("Authorization") or self.headers.get("x-access-token")
                 service.api_requests.append(header)
-                if header in service.accepted:
+                if header in service.accepted and self.path not in service.refused_paths:
                     self.reply(200, {"items": [{"id": 1}]}, {})
                 else:
                     self.reply(401, {"error": "expired"}, {})
@@ -828,12 +830,13 @@ class TestErrors:
     @pytest.mark.parametrize(
         "failure",
         [
+            (408, b"<html>proxy</html>"),
             (429, {"error": "temporarily_unavailable"}),
             (503, {"error": "temporarily_unavailable"}),
             (504, b"<html>gateway</html>"),
             None,
         ],
-        ids=["429", "503", "504", "dropped_connection"],
+        ids=["408", "429", "503", "504", "dropped_connection"],
     )
     def test_temporary_failures_are_retried(self, service, authenticator, clock, failure):
         service.answer(failure, failure, token())
@@ -917,6 +920,13 @@ class TestErrors:
         service.answer((status, {}))
         assert_failure(authenticator, FailureType.system_error)
         assert len(service.requests) == 1
+
+    def test_undecodable_content_is_a_platform_error(self, service, authenticator, clock):
+        service.answer((200, b"leaked-value", {"Content-Encoding": "gzip"}))
+        error = assert_failure(authenticator, FailureType.system_error)
+        assert error.internal_message.endswith(": ContentDecodingError")
+        assert "leaked-value" not in error.as_airbyte_message().trace.error.stack_trace
+        assert len(service.requests) == 1 and clock.waits == []
 
 
 class TestSharing:
@@ -1027,7 +1037,7 @@ class TestRejectedToken:
         monkeypatch.setattr("time.sleep", lambda seconds: None)
 
     @staticmethod
-    def send(service, authenticator, error_mapping=None, **options):
+    def send(service, authenticator, error_mapping=None, path=API_PATH, **options):
         logger = logging.getLogger("airbyte")
         client = HttpClient(
             name="stream",
@@ -1038,7 +1048,7 @@ class TestRejectedToken:
             ),
             **options,
         )
-        return client.send_request("GET", service.url + API_PATH, request_kwargs={})[1]
+        return client.send_request("GET", service.url + path, request_kwargs={})[1]
 
     @pytest.mark.parametrize(
         "error_mapping",
@@ -1214,14 +1224,66 @@ class TestRejectedToken:
         assert service.api_requests == ["Bearer token-1"]
         requested = len(service.requests)
         assert 2 < requested < 10 and 0 < sum(clock.waits) <= 30
-        assert first._state.access_token is None
 
-        # The other streams do not wait for the same answer again.
-        with pytest.raises(AirbyteTracedException) as error:
+        # Another stream whose request is rejected does not wait for the same answer again.
+        with pytest.raises(AirbyteTracedException, match="rejected") as error:
             self.send(service, second)
         assert error.value.failure_type == FailureType.transient_error
         assert len(service.requests) == requested
-        assert service.api_requests == ["Bearer token-1"]
+        assert service.api_requests == ["Bearer token-1"] * 2
+
+        # Later the service may have a newer token.
+        clock.now += 60
+        service.answer(token("token-2"))
+        service.accepted = {"Bearer token-2"}
+        assert self.send(service, second).status_code == 200
+        assert len(service.requests) == requested + 1
+
+    def test_only_the_rejected_stream_fails_while_the_token_is_good(
+        self, service, attempt_file, clock
+    ):
+        """One endpoint answers 401 for a reason of its own. The other accepts the same token."""
+        service.accepted, service.refused_paths = {"Bearer token-1"}, {"/forbidden"}
+        refused, healthy = build(), build()
+        assert self.send(service, healthy).status_code == 200
+        expiry = healthy.get_token_expiry_date()
+
+        with pytest.raises(AirbyteTracedException, match="rejected"):
+            self.send(service, refused, path="/forbidden")
+        requested = len(service.requests)
+        assert healthy.get_token_expiry_date() == expiry
+        assert self.send(service, healthy).status_code == 200
+        assert len(service.requests) == requested
+
+        # The normal renewal may return the token that the one endpoint rejected.
+        healthy.set_token_expiry_date(ab_datetime_now() - timedelta(seconds=1))
+        assert self.send(service, healthy).status_code == 200
+        assert len(service.requests) == requested + 1
+        assert set(service.api_requests) == {"Bearer token-1"}
+
+    def test_an_outage_after_a_rejection_leaves_the_token_to_the_others(
+        self, service, attempt_file, clock
+    ):
+        service.answer(token("token-1"), (503, {}))
+        service.accepted, service.refused_paths = {"Bearer token-1"}, {"/forbidden"}
+        refused, healthy = build(), build()
+        with pytest.raises(AirbyteTracedException, match="temporarily unavailable"):
+            self.send(service, refused, path="/forbidden")
+        requested = len(service.requests)
+        assert self.send(service, healthy).status_code == 200
+        assert len(service.requests) == requested
+
+    def test_refused_access_after_a_rejection_stops_every_stream(
+        self, service, attempt_file, clock
+    ):
+        service.answer(token("token-1"), (403, {"error": "access_denied"}))
+        service.accepted, service.refused_paths = {"Bearer token-1"}, {"/forbidden"}
+        refused, other = build(), build()
+        with pytest.raises(AirbyteTracedException, match="Reconnect the account"):
+            self.send(service, refused, path="/forbidden")
+        with pytest.raises(AirbyteTracedException, match="Reconnect the account"):
+            self.send(service, other)
+        assert len(service.requests) == 2 and len(service.api_requests) == 1
 
     def test_streams_replace_a_rejected_token_once(self, service, attempt_file, clock, monkeypatch):
         service.answer(token("token-1"), token("token-2"), token("token-3"))
@@ -1301,6 +1363,7 @@ class TestSecrets:
         authenticator.get_access_token()
         assert "Retrying in" in caplog.text
         assert SECRET not in caplog.text and "token-1" not in caplog.text
+        assert "token-1" not in repr(authenticator._state)
 
     def test_a_failure_does_not_carry_the_secret(self, service, authenticator, clock):
         service.close()
@@ -1422,6 +1485,18 @@ class TestCertificates:
             assert "SSLError" in error.internal_message
             assert secure_service.service.requests == []
 
+    def test_a_missing_ca_file_is_a_platform_error(self, secure_service, attempt_file, clock):
+        document = attempt_document(
+            secure_service.service.token_url, allow_http=False, ca_file=secure_service.ca_file
+        )
+        attempt_file.write_text(json.dumps(document))
+        authenticator = ManagedOauth2Authenticator(ManagedCredentials.from_environment())
+        Path(secure_service.ca_file).unlink()
+        error = assert_failure(authenticator, FailureType.system_error)
+        assert error.internal_message.endswith(": OSError")
+        assert secure_service.ca_file not in error.as_airbyte_message().trace.error.stack_trace
+        assert secure_service.service.requests == [] and clock.waits == []
+
 
 def assert_failure(authenticator, failure_type=None):
     with pytest.raises(AirbyteTracedException) as error:
@@ -1480,7 +1555,7 @@ def test_managed_sdm_uses_exact_manifest_and_operation(
     }
     path = tmp_path / "manifest.yaml"
     path.write_text(json.dumps(manifest))
-    monkeypatch.setattr(_run, "MANAGED_MANIFEST_PATH", path)
+    monkeypatch.setattr(_run, "LOCAL_MANIFEST_PATH", path)
     monkeypatch.setattr(_run, "installed_version", lambda _: "7.53.0+fixture")
     doc = attempt_document(service.token_url)
     doc["scope"].update(
@@ -1946,16 +2021,23 @@ def test_a_retry_never_waits_past_the_end_of_access(
     with pytest.raises(AirbyteTracedException) as error:
         client.send_request("GET", service.url + API_PATH, request_kwargs={})
     assert error.value.failure_type == FailureType.transient_error
+    access_ends = "access to the connected account will end before the next retry"
+    assert (access_ends in error.value.message) is not waits
     assert [seconds for seconds in slept if seconds] == ([3601] if waits else [])
     assert len(service.api_requests) == (2 if waits else 1)
 
 
 @pytest.mark.parametrize(
-    "problem, failure_type",
-    [("invalid file", "system_error"), ("ended", "transient_error"), ("operation", "config_error")],
+    "problem, failure_type, reason",
+    [
+        ("invalid file", "system_error", "'token_url' is missing or is not text"),
+        ("ended", "transient_error", "The managed credentials expire at 2020-01-01"),
+        ("operation", "config_error", "scope does not match the connector command"),
+        ("another version", "config_error", "installed CDK version differs"),
+    ],
 )
 def test_managed_startup_failures_say_who_can_fix_them(
-    attempt_file, monkeypatch, capsys, problem, failure_type
+    attempt_file, monkeypatch, capsys, problem, failure_type, reason
 ):
     from airbyte_cdk.cli.source_declarative_manifest import _run
 
@@ -1964,15 +2046,44 @@ def test_managed_startup_failures_say_who_can_fix_them(
         del doc["oauth"]["token_url"]
     elif problem == "ended":
         doc["oauth"]["expires_at"] = "2020-01-01T00:00:00Z"
+    elif problem == "another version":
+        doc["scope"]["runtime_version"] = "7.0.1"
     args = ["discover" if problem == "operation" else "read", "--config", "c", "--catalog", "c"]
     attempt_file.write_text(json.dumps(doc))
+    error, output = _failed_start(_run, args, capsys)
+    assert error["failure_type"] == failure_type
+    assert reason in error["internal_message"]
+    assert SECRET not in output
+
+
+@pytest.mark.parametrize(
+    "failure, message",
+    [
+        (AirbyteTracedException(message="For users.", internal_message=SECRET), "For users."),
+        (ValueError(SECRET), "Managed connector initialization failed."),
+    ],
+    ids=["traced", "other"],
+)
+def test_other_startup_failures_do_not_report_their_details(
+    attempt_file, monkeypatch, capsys, failure, message
+):
+    from airbyte_cdk.cli.source_declarative_manifest import _run
+
+    def fail(*args):
+        raise failure
+
+    monkeypatch.setattr(_run, "_get_managed_source", fail)
+    error, output = _failed_start(_run, ["read"], capsys)
+    assert error["message"] == message and not error.get("internal_message")
+    assert SECRET not in output
+
+
+def _failed_start(run, args, capsys):
     with pytest.raises(SystemExit) as stopped:
-        _run.handle_command(args)
+        run.handle_command(args)
     assert stopped.value.code == 1
     output = capsys.readouterr().out
-    error = json.loads(output.strip().splitlines()[-1])["trace"]["error"]
-    assert error["failure_type"] == failure_type
-    assert SECRET not in output
+    return json.loads(output.strip().splitlines()[-1])["trace"]["error"], output
 
 
 @pytest.mark.parametrize("rule", ["config_migrations", "transformations"])

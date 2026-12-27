@@ -3475,7 +3475,7 @@ class ModelToComponentFactory:
 
     def create_oauth_authenticator(
         self, model: OAuthAuthenticatorModel, config: Config, **kwargs: Any
-    ) -> DeclarativeOauth2Authenticator | ManagedOauth2Authenticator:
+    ) -> DeclarativeOauth2Authenticator:
         profile_assertion = (
             self._create_component_from_model(model.profile_assertion, config=config)
             if model.profile_assertion

@@ -69,19 +69,21 @@ The platform sets `AIRBYTE_MANAGED_CREDENTIALS_FILE` only for managed jobs. If t
 - a manifest with custom code, dynamic streams, or rules that rewrite the config;
 - an authenticator at a path that is not approved, or an approved one that an unapproved component shares.
 
+A refusal at startup is reported as an error trace whose `internal_message` gives the reason. The reason never holds a secret or a value from the file's `oauth` part other than `expires_at`.
+
 ## Tokens
 
 The request and response follow Account's `credential-token.v1.yaml`.
 
-| Situation                                        | Behaviour                                                                                                                          |
-| ------------------------------------------------ | ---------------------------------------------------------------------------------------------------------------------------------- |
-| Several streams                                  | They share one token and one renewal.                                                                                              |
-| Renewal                                          | At the end of `expires_in`. Account returns at most half of the remaining lifetime, so the old token is still valid then.          |
-| The API answers 401                              | One renewal and one retry per request. While Account still returns the rejected token, it is asked again after 1, 2 and 4 seconds. |
-| Network errors, 429, 5xx                         | Retried for up to 5 minutes, honouring `Retry-After`. After that a transient error, reused by the other streams for 60 seconds.    |
-| `access_denied` or `invalid_client`              | Final for the job, as a config error.                                                                                              |
-| The same codes in the last two minutes of access | A transient "access has ended" error. Account issues no token when little time is left, and says so with the same code.            |
-| Access has ended                                 | No request is sent, even with a cached token.                                                                                      |
+| Situation                                        | Behaviour                                                                                                                                                                                                                                                                                                            |
+| ------------------------------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Several streams                                  | They share one token and one renewal.                                                                                                                                                                                                                                                                                |
+| Renewal                                          | At the end of `expires_in`. That is at most half of the provider token's remaining lifetime, so the old token is still valid then. It also ends before the attempt does.                                                                                                                                             |
+| The API answers 401                              | One renewal and one retry per request. While Account still returns the rejected token, it is asked again after 1, 2 and 4 seconds. Without a newer token only the rejected request fails, as a transient error. The other streams keep the token. For 60 seconds, more rejections of it fail without asking Account. |
+| Network errors, 408, 429, 5xx                    | Retried for up to 5 minutes, honouring `Retry-After`. After that a transient error, reused by the other streams for 60 seconds.                                                                                                                                                                                      |
+| `access_denied` or `invalid_client`              | Final for the job and all its streams, as a config error.                                                                                                                                                                                                                                                            |
+| The same codes in the last two minutes of access | A transient "access has ended" error. Account issues no token when little time is left, and says so with the same code.                                                                                                                                                                                              |
+| Access has ended                                 | No request is sent, even with a cached token.                                                                                                                                                                                                                                                                        |
 
 A revocation takes effect at the next renewal, or at once if the provider also rejects the token. Until then a cached token stays in use for at most its `expires_in`.
 
@@ -89,15 +91,15 @@ A managed login is only sent to the origin of its approved requester. Redirects 
 
 ## Building the runtime
 
-The version must be plain `7.y.z`, because the platform and the runtime both compare it exactly, and it must equal the image tag. Upstream owns `7.53.0`, so Cherragon builds on that base count up from `7.53.100`. Build in a clean clone of the commit:
+The version must be plain `7.y.z`, because the platform and the runtime both compare it exactly. Upstream owns `7.53.0`, so Cherragon builds on that base count up from `7.53.100`. The image tag is the version, with `-r2`, `-r3` and so on for another build of the same version. Those builds report the same version, so only the digest tells them apart. Build in a clean clone of the commit:
 
 ```bash
-export VERSION=7.53.100 SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
+export VERSION=7.53.100 TAG=7.53.100-r2 SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
 POETRY_DYNAMIC_VERSIONING_BYPASS="$VERSION" uv build --wheel --python 3.13 --out-dir dist
 docker buildx build --platform linux/arm64 --load \
   --label org.opencontainers.image.version="$VERSION" \
   --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
-  -t cherragon/source-declarative-manifest:"$VERSION" .
+  -t cherragon/source-declarative-manifest:"$TAG" .
 ```
 
 The digest depends on how the image reaches the cluster, so measure it there. `docker save … | ctr images import` keeps layers uncompressed and gives the digest in the archive's `index.json`. A push to a registry compresses the layers and gives another one.

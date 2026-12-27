@@ -46,6 +46,7 @@ from airbyte_cdk.sources.declarative.auth.managed_auth_policy import reject
 from airbyte_cdk.sources.declarative.auth.managed_oauth import (
     MANAGED_CREDENTIALS_FILE_ENV,
     ManagedCredentials,
+    ManagedCredentialsError,
     ManagedOauth2Authenticator,
 )
 from airbyte_cdk.sources.declarative.concurrent_declarative_source import (
@@ -95,12 +96,12 @@ class SourceLocalYaml(YamlDeclarativeSource):
         )
 
 
-MANAGED_MANIFEST_PATH = Path("/airbyte/integration_code/source_declarative_manifest/manifest.yaml")
+LOCAL_MANIFEST_PATH = Path("/airbyte/integration_code/source_declarative_manifest/manifest.yaml")
 
 
 def _is_local_manifest_command(args: list[str]) -> bool:
     # Check for a local manifest.yaml file
-    return Path("/airbyte/integration_code/source_declarative_manifest/manifest.yaml").exists()
+    return LOCAL_MANIFEST_PATH.exists()
 
 
 def handle_command(args: list[str]) -> None:
@@ -112,11 +113,18 @@ def handle_command(args: list[str]) -> None:
             assert credentials is not None
             source = _get_managed_source(args, credentials)
         except Exception as error:
-            # Only this module's own errors are reported in full. Others can hold the configuration.
+            # A managed credentials error also gives its reason, which never holds a secret. Of other
+            # traced errors only the user-facing message is safe, and of the rest nothing.
             trace = AirbyteErrorTraceMessage(message="Managed connector initialization failed.")
             if isinstance(error, AirbyteTracedException):
                 trace = AirbyteErrorTraceMessage(
-                    message=error.message or trace.message, failure_type=error.failure_type
+                    message=error.message or trace.message,
+                    internal_message=(
+                        error.internal_message
+                        if isinstance(error, ManagedCredentialsError)
+                        else None
+                    ),
+                    failure_type=error.failure_type,
                 )
             print(
                 orjson.dumps(
@@ -159,9 +167,8 @@ def _get_managed_source(
         reject("The installed CDK version differs from the approved runtime release.")
     # Read once from the exact read-only volume mounted by the workload launcher.
     # Do not accept caller-supplied manifest/component files in managed mode.
-    path = MANAGED_MANIFEST_PATH
     try:
-        raw = path.read_bytes()
+        raw = LOCAL_MANIFEST_PATH.read_bytes()
     except OSError:
         reject("The approved connector manifest is missing.")
     if hashlib.sha256(raw).hexdigest() != scope.manifest_sha256:

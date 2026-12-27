@@ -8,6 +8,9 @@ import requests
 from urllib3.exceptions import LocationParseError
 from urllib3.util import parse_url
 
+from airbyte_cdk.models import FailureType
+from airbyte_cdk.utils.traced_exception import AirbyteTracedException
+
 
 class ManagedRequestAuthenticator(ABC):
     """A workload-scoped credential must still be valid when bytes are sent.
@@ -26,6 +29,14 @@ class ManagedRequestAuthenticator(ABC):
     @abstractmethod
     def authorize_for_send(self, request: requests.PreparedRequest) -> None:
         pass
+
+
+def access_ends_before_retry() -> AirbyteTracedException:
+    return AirbyteTracedException(
+        message="This job's access to the connected account will end before the next retry. Run the job again.",
+        internal_message="Managed credential retry would exceed the operation lease.",
+        failure_type=FailureType.transient_error,
+    )
 
 
 def managed_origin(url: str) -> tuple[str, str, int] | None:

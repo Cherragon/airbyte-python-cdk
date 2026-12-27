@@ -84,7 +84,11 @@ from airbyte_cdk.sources.streams.http.requests_native_auth.protocols import (
     TokenRotatingAuthenticator,
 )
 from airbyte_cdk.sources.streams.http.tcp_keepalive import TcpKeepaliveHTTPAdapter
-from airbyte_cdk.sources.streams.managed_request import ManagedRequestAuthenticator, managed_origin
+from airbyte_cdk.sources.streams.managed_request import (
+    ManagedRequestAuthenticator,
+    access_ends_before_retry,
+    managed_origin,
+)
 from airbyte_cdk.utils.airbyte_secrets_utils import _redact_secrets
 from airbyte_cdk.utils.constants import ENV_REQUEST_CACHE_PATH
 from airbyte_cdk.utils.stream_status_utils import (
@@ -543,7 +547,7 @@ class HttpClient:
             isinstance(authenticator, ManagedRequestAuthenticator)
             and seconds >= authenticator.credential_time_remaining()
         ):
-            raise deadline_exceeded()
+            raise access_ends_before_retry()
 
     def _send(
         self,
