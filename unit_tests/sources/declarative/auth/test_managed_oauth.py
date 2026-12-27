@@ -14,6 +14,7 @@ from email.utils import format_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 from urllib.parse import parse_qsl
+from uuid import UUID
 
 import pytest
 import requests
@@ -23,6 +24,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.x509.oid import NameOID
 from freezegun import freeze_time
 
+from airbyte_cdk.logger import AirbyteLogFormatter
 from airbyte_cdk.models import FailureType
 from airbyte_cdk.sources.declarative.auth import managed_oauth
 from airbyte_cdk.sources.declarative.auth.managed_auth_policy import ManagedAuthPolicy
@@ -243,6 +245,38 @@ def test_delegated_receipt_rejects_another_attempt_or_scope(service, field):
     document = delegated_document(service.token_url)
     document["scope"]["admission"][field] = "11111111-1111-4111-8111-111111111111"
     with pytest.raises(AirbyteTracedException):
+        ManagedCredentials._from_document(document)
+
+
+@pytest.mark.parametrize(
+    "field", ["operation_id", "connection_id", "attempt_id", "tenant_id", "workspace_id"]
+)
+@pytest.mark.parametrize(
+    "value", [..., None, "", 5, "not a uuid", str(UUID(int=0)), TENANT.upper(), f"{{{TENANT}}}"]
+)
+def test_delegated_receipt_requires_every_canonical_id(service, field, value):
+    document = delegated_document(service.token_url)
+    # One identity everywhere, so that only the spelling of the changed field can be refused.
+    document["oauth"].update(tenant_id=TENANT, workspace_id=TENANT, client_id=TENANT)
+    admission = dict.fromkeys(document["scope"]["admission"], TENANT)
+    document["scope"]["admission"] = admission
+    assert ManagedCredentials._from_document(document)
+
+    admission[field] = value
+    if value is ...:
+        del admission[field]
+    with pytest.raises(AirbyteTracedException, match="managed credentials") as error:
+        ManagedCredentials._from_document(document)
+    assert error.value.failure_type == FailureType.system_error
+
+
+@pytest.mark.parametrize("mode", [..., None, "", "token", "renewable_token", "DELEGATED_TOKEN"])
+def test_only_the_delegated_mode_is_accepted(service, mode):
+    document = delegated_document(service.token_url)
+    document["scope"]["mode"] = mode
+    if mode is ...:
+        del document["scope"]["mode"]
+    with pytest.raises(AirbyteTracedException, match="managed credentials"):
         ManagedCredentials._from_document(document)
 
 
@@ -710,9 +744,31 @@ class TestAccessDeadline:
             assert authenticator._state.access_token is None
         assert len(service.requests) == 1
 
+    @pytest.mark.parametrize("status, code", [(403, "access_denied"), (401, "invalid_client")])
+    def test_a_refusal_just_before_it_does_not_blame_the_account(
+        self, service, authenticator, clock, status, code
+    ):
+        """Account caps a token's lifetime a few seconds before access ends, and then refuses the
+        renewal, because too little time is left for another token."""
+        service.answer(token(expires_in=95), (status, {"error": code}))
+        with freeze_time("2029-12-31T23:58:20Z"):
+            assert authenticator.get_access_token() == "token-1"
+        with freeze_time("2029-12-31T23:59:55Z"):
+            self.assert_ended(authenticator)
+        assert len(service.requests) == 2
+
+    @pytest.mark.parametrize("status, code", [(403, "access_denied"), (401, "invalid_client")])
+    def test_an_earlier_refusal_is_about_the_account(
+        self, service, authenticator, clock, status, code
+    ):
+        service.answer((status, {"error": code}))
+        with freeze_time("2029-12-31T23:55:00Z"):
+            error = assert_failure(authenticator, FailureType.config_error)
+        assert "Reconnect the account" in error.message
+
     def test_it_comes_before_an_earlier_failure(self, service, authenticator, clock):
         service.answer((401, {"error": "invalid_client"}))
-        with freeze_time("2029-12-31T23:59:50Z"):
+        with freeze_time("2029-12-31T23:55:00Z"):
             assert_failure(authenticator, FailureType.config_error)
         with freeze_time("2030-01-01T00:00:00Z"):
             self.assert_ended(authenticator)
@@ -1545,6 +1601,25 @@ _MANAGED_KINDS = [
     ("api-key", "Key "),
     ("session", "Token "),
 ]
+
+
+@pytest.mark.parametrize("kind,prefix", _MANAGED_KINDS)
+def test_debug_logs_of_requests_and_renewals_hold_no_secret(
+    attempt_file, service, kind, prefix, caplog, monkeypatch
+):
+    monkeypatch.setattr("time.sleep", lambda seconds: None)
+    caplog.set_level(logging.DEBUG)
+    caplog.set_level(logging.DEBUG, logger="airbyte")
+    # As in a job, format each record when it is logged, with the secrets known at that time.
+    caplog.handler.setFormatter(AirbyteLogFormatter())
+    service.answer(token("token-1"), (503, {}), token("token-2"))
+    service.accepted = {f"{prefix}token-2"}
+    requester = _managed_requester(attempt_file, service, service.url + API_PATH, kind)
+    assert requester.send_request().status_code == 200
+    assert service.api_requests == [f"{prefix}token-1", f"{prefix}token-2"]
+    assert "Making outbound API request" in caplog.text
+    assert "Managed access token request failed" in caplog.text
+    assert not any(secret in caplog.text for secret in (SECRET, "token-1", "token-2"))
 
 
 @pytest.mark.parametrize("kind,prefix", _MANAGED_KINDS)

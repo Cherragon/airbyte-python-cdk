@@ -43,6 +43,9 @@ _MAX_BACKOFF_SECONDS = 30.0
 _FAILURE_REUSE_SECONDS = 60.0
 # How long to wait for a newer token each time the service returns the one the API rejected.
 _REJECTED_TOKEN_WAITS_SECONDS = (1.0, 2.0, 4.0)
+# The account service issues no new token when a job's access is about to end, and refuses with the
+# same code as for a disconnected account. Its limit is configurable and about a minute.
+_ACCESS_ENDING_SECONDS = 120.0
 _REFUSAL_STATUS_CODES = frozenset({400, 401, 403})
 _REFUSAL_ERROR_CODES = frozenset({"invalid_client", "access_denied"})
 _KNOWN_ERROR_CODES = frozenset(
@@ -342,12 +345,15 @@ class ManagedOauth2Authenticator(
 
     def _ensure_access_has_not_ended(self) -> None:
         if self._remaining_access_seconds() <= 0:
-            # Not a config error, because running the job again gives it new access.
-            raise AirbyteTracedException(
-                message="This job's access to the connected account has ended. Run the job again.",
-                internal_message=f"The managed credentials expired at {self._credentials.expires_at}.",
-                failure_type=FailureType.transient_error,
-            )
+            raise self._access_ended()
+
+    def _access_ended(self) -> AirbyteTracedException:
+        # Not a config error, because running the job again gives it new access.
+        return AirbyteTracedException(
+            message="This job's access to the connected account has ended. Run the job again.",
+            internal_message=f"The managed credentials expire at {self._credentials.expires_at}.",
+            failure_type=FailureType.transient_error,
+        )
 
     def credential_time_remaining(self) -> float:
         self._ensure_access_has_not_ended()
@@ -513,6 +519,9 @@ class ManagedOauth2Authenticator(
         status, code = response.status_code, self._error_code(response)
         reason = f"HTTP {status}, {code}"
         if status in _REFUSAL_STATUS_CODES and code in _REFUSAL_ERROR_CODES:
+            if self._remaining_access_seconds() <= _ACCESS_ENDING_SECONDS:
+                # If the account was in fact disconnected, the next job's admission says so.
+                raise self._access_ended()
             raise AirbyteTracedException(
                 message="Access to the connected account was refused. Reconnect the account, or run the job again if its access has ended.",
                 internal_message=f"The account service refused a managed access token: {reason}",
