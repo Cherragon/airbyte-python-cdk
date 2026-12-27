@@ -21,16 +21,16 @@ Companion: [Platform qualification backlog](https://github.com/Cherragon/airbyte
 
 ## Implementation tasks
 
-| Task | CDK deliverable |
-| --- | --- |
-| CQ-01 | Catalogue discovery and exact connector release inventory. |
-| CQ-02 | Manifest/specification and authentication inspector. |
-| CQ-03 | Authentication classifier and Account capability matching. |
-| CQ-04 | Deterministic candidate credential profile generation. |
-| CQ-05 | Automated compatibility and credential qualification harness. |
+| Task  | CDK deliverable                                                |
+| ----- | -------------------------------------------------------------- |
+| CQ-01 | Catalogue discovery and exact connector release inventory.     |
+| CQ-02 | Manifest/specification and authentication inspector.           |
+| CQ-03 | Authentication classifier and Account capability matching.     |
+| CQ-04 | Deterministic candidate credential profile generation.         |
+| CQ-05 | Automated compatibility and credential qualification harness.  |
 | CQ-06 | Versioned candidate output, with platform validator agreement. |
-| CQ-07 | Incremental upstream release qualification in CI. |
-| CQ-08 | Coverage reporting and actionable exception workflow. |
+| CQ-07 | Incremental upstream release qualification in CI.              |
+| CQ-08 | Coverage reporting and actionable exception workflow.          |
 
 ### Discovery and inspection (CQ-01–02)
 
