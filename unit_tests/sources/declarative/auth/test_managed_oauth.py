@@ -211,13 +211,55 @@ def attempt_document(token_url, /, **changes):
             "runtime_version": "7.53.0",
             "manifest_sha256": "a" * 64,
             "credential_ref": TENANT,
-            "mode": "token",
+            "mode": "delegated_token",
+            "admission": {
+                "operation_id": TENANT,
+                "connection_id": WORKSPACE,
+                "attempt_id": ATTEMPT,
+                "tenant_id": TENANT,
+                "workspace_id": WORKSPACE,
+            },
             "authenticators": {
                 "/streams/0/retriever/requester/authenticator": "OAuthAuthenticator"
             },
         },
         "oauth": {k: v for k, v in oauth.items() if v is not ...},
     }
+
+
+def delegated_document(token_url):
+    return attempt_document(token_url)
+
+
+def test_delegated_receipt_uses_the_existing_data_plane(service):
+    credentials = ManagedCredentials._from_document(delegated_document(service.token_url))
+    authenticator = ManagedOauth2Authenticator(credentials)
+    assert authenticator.get_access_token() == "token-1"
+    assert credentials.scope.admission.attempt_id == ATTEMPT
+
+
+@pytest.mark.parametrize("field", ["attempt_id", "tenant_id", "workspace_id"])
+def test_delegated_receipt_rejects_another_attempt_or_scope(service, field):
+    document = delegated_document(service.token_url)
+    document["scope"]["admission"][field] = "11111111-1111-4111-8111-111111111111"
+    with pytest.raises(AirbyteTracedException):
+        ManagedCredentials._from_document(document)
+
+
+@pytest.mark.parametrize("change", ["missing", "extra", "downgrade", "missing_source"])
+def test_delegated_receipt_requires_the_complete_connection_scope(service, change):
+    document = delegated_document(service.token_url)
+    if change == "missing":
+        document["scope"].pop("admission")
+    elif change == "extra":
+        document["scope"]["admission"]["unexpected"] = "value"
+    elif change == "downgrade":
+        document["scope"]["mode"] = "token"
+    else:
+        document["scope"]["source_id"] = None
+        document["scope"]["operation"] = "CHECK"
+    with pytest.raises(AirbyteTracedException):
+        ManagedCredentials._from_document(document)
 
 
 @pytest.fixture
@@ -845,6 +887,7 @@ class TestSharing:
         service.answer(token("token-1"), token("token-2"))
         first = build()
         document = attempt_document(service.token_url, client_id=WORKSPACE)
+        document["scope"]["admission"]["attempt_id"] = WORKSPACE
         attempt_file.write_text(json.dumps(document))
         assert [first.get_access_token(), build().get_access_token()] == ["token-1", "token-2"]
 
