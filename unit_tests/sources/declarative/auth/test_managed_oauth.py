@@ -1356,10 +1356,31 @@ class TestRejectedToken:
 
     def test_an_expired_token_is_not_used_while_another_stream_renews(self, service, renewing):
         service.answer(token("token-2"))
-        other = build()
-        other.set_token_expiry_date(ab_datetime_now() - timedelta(seconds=1))
-        service.accepted, service.refused_paths = {"Bearer token-2"}, set()
-        waiting = [renewing.pool.submit(self.send, service, build()) for _ in range(3)]
+        # The API would still accept the expired token, so only the stream itself can hold it back.
+        service.accepted, service.refused_paths = {"Bearer token-1", "Bearer token-2"}, set()
+        streams = [build() for _ in range(3)]
+        streams[0].set_token_expiry_date(ab_datetime_now() - timedelta(seconds=1))
+        at_the_lock = threading.Semaphore(0)
+
+        class AnnouncedLock:
+            def __init__(self, lock):
+                self.lock = lock
+
+            def __enter__(self):
+                at_the_lock.release()
+                return self.lock.__enter__()
+
+            def __exit__(self, *args):
+                return self.lock.__exit__(*args)
+
+        for stream in streams:
+            stream._token_refresh_lock = AnnouncedLock(stream._token_refresh_lock)
+        waiting = [renewing.pool.submit(self.send, service, stream) for stream in streams]
+        for _ in streams:
+            assert at_the_lock.acquire(timeout=5), "a stream did not wait for the renewal"
+        assert service.api_requests == ["Bearer token-1"]
+        assert not any(future.done() for future in (renewing.future, *waiting))
+
         service.may_answer.set()
         for future in (renewing.future, *waiting):
             assert future.result(timeout=10).status_code == 200
