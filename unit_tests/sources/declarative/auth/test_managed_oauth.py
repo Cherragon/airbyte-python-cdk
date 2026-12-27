@@ -211,7 +211,14 @@ def attempt_document(token_url, /, **changes):
             "runtime_version": "7.53.0",
             "manifest_sha256": "a" * 64,
             "credential_ref": TENANT,
-            "mode": "token",
+            "mode": "delegated_token",
+            "admission": {
+                "operation_id": TENANT,
+                "connection_id": WORKSPACE,
+                "attempt_id": ATTEMPT,
+                "tenant_id": TENANT,
+                "workspace_id": WORKSPACE,
+            },
             "authenticators": {
                 "/streams/0/retriever/requester/authenticator": "OAuthAuthenticator"
             },
@@ -221,16 +228,7 @@ def attempt_document(token_url, /, **changes):
 
 
 def delegated_document(token_url):
-    document = attempt_document(token_url)
-    document["scope"]["mode"] = "delegated_token"
-    document["scope"]["admission"] = {
-        "operation_id": TENANT,
-        "connection_id": WORKSPACE,
-        "attempt_id": ATTEMPT,
-        "tenant_id": TENANT,
-        "workspace_id": WORKSPACE,
-    }
-    return document
+    return attempt_document(token_url)
 
 
 def test_delegated_receipt_uses_the_existing_data_plane(service):
@@ -889,6 +887,7 @@ class TestSharing:
         service.answer(token("token-1"), token("token-2"))
         first = build()
         document = attempt_document(service.token_url, client_id=WORKSPACE)
+        document["scope"]["admission"]["attempt_id"] = WORKSPACE
         attempt_file.write_text(json.dumps(document))
         assert [first.get_access_token(), build().get_access_token()] == ["token-1", "token-2"]
 

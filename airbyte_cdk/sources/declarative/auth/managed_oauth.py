@@ -78,7 +78,7 @@ class ManagedOperation:
     operation: str
     workload_id: str
     airbyte_workspace_id: str
-    source_id: Optional[str]
+    source_id: str
     definition_id: str
     definition_version_id: str
     runtime_release_id: str
@@ -86,21 +86,18 @@ class ManagedOperation:
     manifest_sha256: str
     credential_ref: str
     authenticators: Tuple[Tuple[str, str], ...]
-    admission: Optional[DelegatedAdmission] = None
+    admission: DelegatedAdmission
 
     @classmethod
     def from_document(cls, scope: Any) -> "ManagedOperation":
-        if not isinstance(scope, dict) or scope.get("mode") not in ("token", "delegated_token"):
+        if not isinstance(scope, dict) or scope.get("mode") != "delegated_token":
             raise _invalid_file("its operation scope is missing or invalid")
-        delegated = scope["mode"] == "delegated_token"
-        if not delegated and "admission" in scope:
-            raise _invalid_file("its delegated admission is inconsistent with the credential mode")
-        admission = DelegatedAdmission.from_document(scope.get("admission")) if delegated else None
+        admission = DelegatedAdmission.from_document(scope.get("admission"))
         operation = scope.get("operation")
         if operation not in ("CHECK", "DISCOVER", "READ"):
             raise _invalid_file("its operation is not supported")
         source = scope.get("source_id")
-        if source is None and (operation != "CHECK" or delegated):
+        if source is None:
             raise _invalid_file("its source identity is missing")
         version = _required_string(scope, "runtime_version")
         if not re.fullmatch(r"7\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
@@ -132,7 +129,7 @@ class ManagedOperation:
             operation=operation,
             workload_id=_required_string(scope, "workload_id"),
             airbyte_workspace_id=_required_uuid(scope, "airbyte_workspace_id"),
-            source_id=_required_uuid(scope, "source_id") if source is not None else None,
+            source_id=_required_uuid(scope, "source_id"),
             definition_id=_required_uuid(scope, "definition_id"),
             definition_version_id=_required_uuid(scope, "definition_version_id"),
             runtime_release_id=_required_string(scope, "runtime_release_id"),
@@ -215,14 +212,13 @@ class ManagedCredentials:
         tenant_id = _required_uuid(oauth, "tenant_id")
         workspace_id = _required_uuid(oauth, "workspace_id")
         client_id = _required_uuid(oauth, "client_id")
-        if scope.admission is not None:
-            admitted = scope.admission
-            if (admitted.tenant_id, admitted.workspace_id, admitted.attempt_id) != (
-                tenant_id,
-                workspace_id,
-                client_id,
-            ):
-                raise _invalid_file("its access-token identity differs from the delegated receipt")
+        admitted = scope.admission
+        if (admitted.tenant_id, admitted.workspace_id, admitted.attempt_id) != (
+            tenant_id,
+            workspace_id,
+            client_id,
+        ):
+            raise _invalid_file("its access-token identity differs from the delegated receipt")
 
         return cls(
             token_url=_valid_token_url(_required_string(oauth, "token_url"), allow_http),
