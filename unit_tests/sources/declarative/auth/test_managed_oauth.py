@@ -220,6 +220,50 @@ def attempt_document(token_url, /, **changes):
     }
 
 
+def delegated_document(token_url):
+    document = attempt_document(token_url)
+    document["scope"]["mode"] = "delegated_token"
+    document["scope"]["admission"] = {
+        "operation_id": TENANT,
+        "connection_id": WORKSPACE,
+        "attempt_id": ATTEMPT,
+        "tenant_id": TENANT,
+        "workspace_id": WORKSPACE,
+    }
+    return document
+
+
+def test_delegated_receipt_uses_the_existing_data_plane(service):
+    credentials = ManagedCredentials._from_document(delegated_document(service.token_url))
+    authenticator = ManagedOauth2Authenticator(credentials)
+    assert authenticator.get_access_token() == "token-1"
+    assert credentials.scope.admission.attempt_id == ATTEMPT
+
+
+@pytest.mark.parametrize("field", ["attempt_id", "tenant_id", "workspace_id"])
+def test_delegated_receipt_rejects_another_attempt_or_scope(service, field):
+    document = delegated_document(service.token_url)
+    document["scope"]["admission"][field] = "11111111-1111-4111-8111-111111111111"
+    with pytest.raises(AirbyteTracedException):
+        ManagedCredentials._from_document(document)
+
+
+@pytest.mark.parametrize("change", ["missing", "extra", "downgrade", "missing_source"])
+def test_delegated_receipt_requires_the_complete_connection_scope(service, change):
+    document = delegated_document(service.token_url)
+    if change == "missing":
+        document["scope"].pop("admission")
+    elif change == "extra":
+        document["scope"]["admission"]["unexpected"] = "value"
+    elif change == "downgrade":
+        document["scope"]["mode"] = "token"
+    else:
+        document["scope"]["source_id"] = None
+        document["scope"]["operation"] = "CHECK"
+    with pytest.raises(AirbyteTracedException):
+        ManagedCredentials._from_document(document)
+
+
 @pytest.fixture
 def attempt_file(tmp_path, monkeypatch, service):
     path = tmp_path / "managedCredentials.json"

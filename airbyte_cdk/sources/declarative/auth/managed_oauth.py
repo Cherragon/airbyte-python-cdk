@@ -51,6 +51,27 @@ _KNOWN_ERROR_CODES = frozenset(
 
 
 @dataclass(frozen=True)
+class DelegatedAdmission:
+    """The admitted connection operation; the runtime can only consume its receipt."""
+
+    operation_id: str
+    connection_id: str
+    attempt_id: str
+    tenant_id: str
+    workspace_id: str
+
+    @classmethod
+    def from_document(cls, document: Any) -> "DelegatedAdmission":
+        fields = {"operation_id", "connection_id", "attempt_id", "tenant_id", "workspace_id"}
+        if not isinstance(document, dict) or set(document) != fields:
+            raise _invalid_file("its delegated admission receipt is missing or invalid")
+        values = {name: _required_uuid(document, name) for name in fields}
+        if any(UUID(value).int == 0 or document[name] != value for name, value in values.items()):
+            raise _invalid_file("its delegated admission UUIDs are not canonical and nonzero")
+        return cls(**values)
+
+
+@dataclass(frozen=True)
 class ManagedOperation:
     """Non-secret, platform-owned identity and resolved authenticator approvals."""
 
@@ -65,16 +86,21 @@ class ManagedOperation:
     manifest_sha256: str
     credential_ref: str
     authenticators: Tuple[Tuple[str, str], ...]
+    admission: Optional[DelegatedAdmission] = None
 
     @classmethod
     def from_document(cls, scope: Any) -> "ManagedOperation":
-        if not isinstance(scope, dict) or scope.get("mode") != "token":
+        if not isinstance(scope, dict) or scope.get("mode") not in ("token", "delegated_token"):
             raise _invalid_file("its operation scope is missing or invalid")
+        delegated = scope["mode"] == "delegated_token"
+        if not delegated and "admission" in scope:
+            raise _invalid_file("its delegated admission is inconsistent with the credential mode")
+        admission = DelegatedAdmission.from_document(scope.get("admission")) if delegated else None
         operation = scope.get("operation")
         if operation not in ("CHECK", "DISCOVER", "READ"):
             raise _invalid_file("its operation is not supported")
         source = scope.get("source_id")
-        if source is None and operation != "CHECK":
+        if source is None and (operation != "CHECK" or delegated):
             raise _invalid_file("its source identity is missing")
         version = _required_string(scope, "runtime_version")
         if not re.fullmatch(r"7\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)", version):
@@ -114,6 +140,7 @@ class ManagedOperation:
             manifest_sha256=digest,
             credential_ref=_required_uuid(scope, "credential_ref"),
             authenticators=tuple(sorted(approvals.items())),
+            admission=admission,
         )
 
 
@@ -184,15 +211,28 @@ class ManagedCredentials:
         if not isinstance(allow_http, bool):
             raise _invalid_file("'allow_http' is not true or false")
 
+        scope = ManagedOperation.from_document(document.get("scope"))
+        tenant_id = _required_uuid(oauth, "tenant_id")
+        workspace_id = _required_uuid(oauth, "workspace_id")
+        client_id = _required_uuid(oauth, "client_id")
+        if scope.admission is not None:
+            admitted = scope.admission
+            if (admitted.tenant_id, admitted.workspace_id, admitted.attempt_id) != (
+                tenant_id,
+                workspace_id,
+                client_id,
+            ):
+                raise _invalid_file("its access-token identity differs from the delegated receipt")
+
         return cls(
             token_url=_valid_token_url(_required_string(oauth, "token_url"), allow_http),
-            tenant_id=_required_uuid(oauth, "tenant_id"),
-            workspace_id=_required_uuid(oauth, "workspace_id"),
-            client_id=_required_uuid(oauth, "client_id"),
+            tenant_id=tenant_id,
+            workspace_id=workspace_id,
+            client_id=client_id,
             client_secret=client_secret,
             expires_at=_valid_expiry(_required_string(oauth, "expires_at")),
             ca_file=ca_file,
-            scope=ManagedOperation.from_document(document.get("scope")),
+            scope=scope,
         )
 
 
