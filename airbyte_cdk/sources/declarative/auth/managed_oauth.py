@@ -47,7 +47,7 @@ _FAILURE_REUSE_SECONDS = 60.0
 # How long to wait for a newer token each time the service returns the one the API rejected.
 _REJECTED_TOKEN_WAITS_SECONDS = (1.0, 2.0, 4.0)
 # The account service issues no new token when a job's access is about to end, and refuses with the
-# same code as for a disconnected account. Its limit is configurable and about a minute.
+# same code as for a disconnected account. Its limit is configurable, and must stay below this one.
 _ACCESS_ENDING_SECONDS = 120.0
 _RETRYABLE_CLIENT_ERRORS = frozenset({408, 429})
 _REFUSAL_STATUS_CODES = frozenset({400, 401, 403})
@@ -303,13 +303,19 @@ class _RetryableTokenError(Exception):
 
 @dataclass
 class _TokenState:
-    """The current token for one attempt, shared by every authenticator in the process."""
+    """The current token for one attempt, shared by every authenticator in the process.
 
+    `renewal_lock` allows one renewal at a time. It is held while the account service is asked,
+    which can take minutes, and guards every field. `token_lock` is only held to read or write the
+    token together with its expiry, so that streams can use a valid token during a renewal.
+    """
+
+    renewal_lock: Any = field(default_factory=threading.RLock, repr=False)
+    token_lock: Any = field(default_factory=threading.Lock, repr=False)
     access_token: Optional[str] = field(default=None, repr=False)
     # The token that the API rejected while the account service still had no newer one.
     unreplaced_token: Optional[str] = field(default=None, repr=False)
     unreplaced_until: float = 0.0
-    lock: Any = field(default_factory=threading.RLock, repr=False)
     expiry_date: AirbyteDateTime = field(
         default_factory=lambda: AirbyteDateTime.from_datetime(datetime.min)
     )
@@ -325,8 +331,7 @@ class ManagedOauth2Authenticator(
 
     It replaces the provider's refresh-token flow of an `OAuthAuthenticator` when the platform supplies
     `ManagedCredentials`. Nothing from the manifest's authenticator or the connector's config is used,
-    and no updated config is ever emitted. Expiry checks, locking and refresh after a rejected request
-    come from `AbstractOauth2Authenticator`.
+    and no updated config is ever emitted.
     """
 
     # Every stream builds its own authenticator, but they all act for the same attempt. Sharing the
@@ -341,14 +346,35 @@ class ManagedOauth2Authenticator(
             self._state = self._states.setdefault(credentials, _TokenState())
         # A slow authority call for one account must not serialize unrelated accounts or
         # ordinary OAuth authenticators. Streams sharing this scope share this lock.
-        self._token_refresh_lock = self._state.lock
+        self._token_refresh_lock = self._state.renewal_lock
 
     def get_access_token(self) -> str:
+        self._ensure_access_has_not_ended()
+        token = self._valid_token()
+        if token is None:
+            with self._token_refresh_lock:
+                # Another stream may have renewed it while this one waited.
+                token = self._valid_token()
+                if token is None:
+                    self.refresh_and_set_access_token()
+                    token = self.access_token
+        self._ensure_access_has_not_ended()
+        return token
+
+    def _valid_token(self) -> Optional[str]:
+        with self._state.token_lock:
+            if self._state.access_token is None or self.token_has_expired():
+                return None
+            return self.access_token
+
+    def refresh_and_set_access_token(self) -> None:
         with self._token_refresh_lock:
-            self._ensure_access_has_not_ended()
-            token = super().get_access_token()
-            self._ensure_access_has_not_ended()
-            return token
+            self._set_token(*self.refresh_access_token())
+
+    def _set_token(self, token: str, expires_at: AirbyteDateTime) -> None:
+        with self._state.token_lock:
+            self.access_token = token
+            self.set_token_expiry_date(expires_at)
 
     def token_has_expired(self) -> bool:
         return ab_datetime_now() >= self.get_token_expiry_date()
@@ -387,6 +413,9 @@ class ManagedOauth2Authenticator(
         One endpoint can answer 401 for a reason of its own. The other streams therefore keep the
         token until there is a newer one, and only the rejected request fails without one.
         """
+        current = self._valid_token()
+        if current is not None and not sent(current):
+            return
         with self._token_refresh_lock:
             self._ensure_access_has_not_ended()
             state = self._state
@@ -405,8 +434,7 @@ class ManagedOauth2Authenticator(
                 state.unreplaced_token = rejected
                 state.unreplaced_until = time.monotonic() + _FAILURE_REUSE_SECONDS
                 raise self._no_newer_token()
-            self.access_token = token
-            self.set_token_expiry_date(expires_at)
+            self._set_token(token, expires_at)
 
     @staticmethod
     def _no_newer_token() -> AirbyteTracedException:
@@ -423,8 +451,9 @@ class ManagedOauth2Authenticator(
         if failure.failure_type == FailureType.config_error:
             # Refused access is final, also for the streams that still have a token.
             state.failure_reused_until = math.inf
-            state.access_token = None
-            state.expiry_date = ab_datetime_now()
+            with state.token_lock:
+                state.access_token = None
+                state.expiry_date = ab_datetime_now()
 
     def refresh_access_token(self) -> Tuple[str, AirbyteDateTime]:
         """Ask the account service for a token. The caller holds the refresh lock.

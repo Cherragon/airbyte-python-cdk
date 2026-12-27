@@ -747,6 +747,36 @@ class HttpClient:
             and response.status_code != 429
         )
 
+    def _describe_failure(
+        self,
+        request: requests.PreparedRequest,
+        response: Optional[requests.Response],
+        exc: Optional[requests.RequestException],
+    ) -> Tuple[str, str]:
+        """A short and a detailed description of a failed request, both without secrets."""
+        if response is not None:
+            failure = _redact_secrets(
+                f"'{request.method}' request to '{request.url}' failed with status code '{response.status_code}'"
+            )
+            detail = message_detail(
+                self._error_message_parser.parse_response_error_message,
+                response,
+                require_json=type(self._error_message_parser) is JsonErrorMessageParser,
+            )
+            excerpt = body_excerpt(response)
+            if detail:
+                internal_message = (
+                    f"{failure} and error message: '{detail}'. Response body: {excerpt}"
+                )
+                failure += f": {detail}"
+            else:
+                internal_message = f"{failure}. Response body: {excerpt}"
+        else:
+            failure = internal_message = _redact_secrets(
+                f"'{request.method}' request to '{request.url}' failed with exception: '{exc}'"
+            )
+        return failure, internal_message
+
     def _handle_error_resolution(
         self,
         response: Optional[requests.Response],
@@ -861,10 +891,13 @@ class HttpClient:
                         )
                     self._token_refresh_outcomes[request] = True
                 except AirbyteTracedException as refresh_error:
-                    # Without another token, a retry would only send the rejected one again.
-                    if refresh_error.failure_type == FailureType.config_error or isinstance(
-                        self._session.auth, TokenReplacingAuthenticator
-                    ):
+                    if isinstance(self._session.auth, TokenReplacingAuthenticator):
+                        # Without another token, a retry would only send the rejected one again. The
+                        # API may have rejected it for a reason of its own, which only it can name.
+                        self._logger.error(self._describe_failure(request, response, exc)[1])
+                        self._evict_key(request)
+                        raise
+                    if refresh_error.failure_type == FailureType.config_error:
                         self._evict_key(request)
                         raise
                     self._logger.warning(
@@ -897,27 +930,7 @@ class HttpClient:
                 )
 
         if error_resolution.response_action == ResponseAction.FAIL:
-            if response is not None:
-                failure = _redact_secrets(
-                    f"'{request.method}' request to '{request.url}' failed with status code '{response.status_code}'"
-                )
-                detail = message_detail(
-                    self._error_message_parser.parse_response_error_message,
-                    response,
-                    require_json=type(self._error_message_parser) is JsonErrorMessageParser,
-                )
-                excerpt = body_excerpt(response)
-                if detail:
-                    internal_message = (
-                        f"{failure} and error message: '{detail}'. Response body: {excerpt}"
-                    )
-                    failure += f": {detail}"
-                else:
-                    internal_message = f"{failure}. Response body: {excerpt}"
-            else:
-                failure = internal_message = _redact_secrets(
-                    f"'{request.method}' request to '{request.url}' failed with exception: '{exc}'"
-                )
+            failure, internal_message = self._describe_failure(request, response, exc)
             message = handler_message or failure
 
             self._logger.error(internal_message)

@@ -1,8 +1,8 @@
 # CQ — Automated source catalogue inspection, profile generation and qualification
 
-**Status:** Deferred backlog — not started.  
-**Start gate:** Both current managed-credential and shared-runtime implementations have passed the agreed compilation, image build, regression and isolated combined execution checks and have been accepted by the owner. Use accepted descendant revisions, not necessarily the correction commits linked below.  
-**Sequencing:** This note does not change the existing roadmap, authorize immediate implementation, block separately planned quota-management work or authorize deployment/publication/customer data access.
+- **Status:** Deferred backlog — not started.
+- **Start gate:** Both current managed-credential and shared-runtime implementations have passed the agreed compilation, image build, regression and isolated combined execution checks and have been accepted by the owner. Use accepted descendant revisions, not necessarily the correction commits linked below.
+- **Sequencing:** This note does not change the existing roadmap, authorize immediate implementation, block separately planned quota-management work or authorize deployment/publication/customer data access.
 
 Starting review references: [Platform correction](https://github.com/Cherragon/airbyte-platform/commit/d7a4f972bd06462704a93fcbeaaebbcfafcd1c7e); [CDK correction](https://github.com/Cherragon/airbyte-python-cdk/commit/cef28efd074269e395a25db9293da268ed2faf5f).
 

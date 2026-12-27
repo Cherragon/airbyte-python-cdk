@@ -1049,8 +1049,6 @@ class ModelToComponentFactory:
             template = model.api_token
             # The managed policy only allows a single config variable, optionally with literal
             # prefix or suffix. Reuse the session token interpolator for this simple shape.
-            import re
-
             template = re.sub(
                 r"\{\{[^{}]+\}\}", "{{ session_token }}", template or "{{ session_token }}"
             )

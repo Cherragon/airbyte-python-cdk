@@ -87,6 +87,9 @@ class AccountService:
         self.api_requests = []
         self.accepted = set()
         self.refused_paths = set()
+        self.refusal = {"error": "expired"}
+        self.asked, self.may_answer = threading.Event(), threading.Event()
+        self.may_answer.set()
         self._lock = threading.Lock()
         service = self
 
@@ -97,6 +100,9 @@ class AccountService:
                     service.requests.append(
                         SimpleNamespace(path=self.path, headers=dict(self.headers), body=body)
                     )
+                service.asked.set()
+                service.may_answer.wait(10)
+                with service._lock:
                     many = len(service.responses) > 1
                     response = service.responses.pop(0) if many else service.responses[0]
                 if response is None:
@@ -111,7 +117,7 @@ class AccountService:
                 if header in service.accepted and self.path not in service.refused_paths:
                     self.reply(200, {"items": [{"id": 1}]}, {})
                 else:
-                    self.reply(401, {"error": "expired"}, {})
+                    self.reply(401, service.refusal, {})
 
             def reply(self, status, content, headers):
                 raw = content if isinstance(content, bytes) else json.dumps(content).encode()
@@ -1310,6 +1316,75 @@ class TestRejectedToken:
             assert [response.status_code for response in responses] == [200] * len(streams)
         assert len(sent_with_old_token) == len(streams)
         assert len(service.requests) == 2
+
+    @pytest.fixture
+    def renewing(self, service, attempt_file):
+        """A stream whose rejected token is being renewed, until `may_answer` is set."""
+        service.accepted, service.refused_paths = {"Bearer token-1"}, {"/forbidden"}
+        build().get_access_token()
+        service.asked.clear()
+        service.may_answer.clear()
+        with ThreadPoolExecutor(4) as pool:
+            future = pool.submit(self.send, service, build(), path="/forbidden")
+            try:
+                assert service.asked.wait(10)
+                yield SimpleNamespace(pool=pool, future=future)
+            finally:
+                service.may_answer.set()
+
+    def test_a_valid_token_is_used_while_another_stream_renews(self, service, renewing):
+        service.answer((403, {"error": "access_denied"}))
+        healthy, late = build(), build()
+        response = renewing.pool.submit(self.send, service, healthy).result(timeout=5)
+        assert response.status_code == 200 and response.request.headers["Authorization"] == (
+            "Bearer token-1"
+        )
+        # Rejected with a token that was already replaced: there is nothing to wait for.
+        old = SimpleNamespace(headers={"Authorization": "Bearer token-0"})
+        renewing.pool.submit(late.replace_rejected_token, old).result(timeout=5)
+        assert not renewing.future.done() and len(service.requests) == 2
+
+        # The refusal of that renewal is final for the healthy stream too.
+        sent = len(service.api_requests)
+        service.may_answer.set()
+        with pytest.raises(AirbyteTracedException, match="Reconnect the account"):
+            renewing.future.result(timeout=10)
+        with pytest.raises(AirbyteTracedException, match="Reconnect the account") as error:
+            self.send(service, healthy)
+        assert error.value.failure_type == FailureType.config_error
+        assert len(service.api_requests) == sent
+
+    def test_an_expired_token_is_not_used_while_another_stream_renews(self, service, renewing):
+        service.answer(token("token-2"))
+        other = build()
+        other.set_token_expiry_date(ab_datetime_now() - timedelta(seconds=1))
+        service.accepted, service.refused_paths = {"Bearer token-2"}, set()
+        waiting = [renewing.pool.submit(self.send, service, build()) for _ in range(3)]
+        service.may_answer.set()
+        for future in (renewing.future, *waiting):
+            assert future.result(timeout=10).status_code == 200
+        assert service.api_requests == ["Bearer token-1"] + ["Bearer token-2"] * 4
+        assert len(service.requests) == 2
+
+    @pytest.mark.parametrize("renewal", ["same token", "outage", "refused"])
+    def test_the_apis_answer_is_logged_when_there_is_no_newer_token(
+        self, service, authenticator, clock, caplog, renewal
+    ):
+        answers = {
+            "same token": (token(), FailureType.transient_error),
+            "outage": ((503, {}), FailureType.transient_error),
+            "refused": ((403, {"error": "access_denied"}), FailureType.config_error),
+        }
+        answer, failure_type = answers[renewal]
+        service.answer(token(), answer)
+        service.refusal = {"error": {"message": "Delegation denied for token-1"}}
+        with pytest.raises(AirbyteTracedException) as error:
+            self.send(service, authenticator)
+        assert error.value.failure_type == failure_type
+        logged = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+        assert len(logged) == 1
+        assert "status code '401'" in logged[0] and "Delegation denied for ****" in logged[0]
+        assert "token-1" not in caplog.text
 
     def test_a_refusal_ends_the_request(self, service, authenticator, clock):
         service.answer(token("token-1"), (403, {"error": "access_denied"}))
