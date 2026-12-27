@@ -64,6 +64,16 @@ from airbyte_cdk.sources.declarative.auth.declarative_authenticator import (
     NoAuth,
 )
 from airbyte_cdk.sources.declarative.auth.jwt import JwtAlgorithm
+from airbyte_cdk.sources.declarative.auth.managed_auth_policy import (
+    ManagedApiKeyAuthenticator,
+    ManagedAuthPolicy,
+    ManagedBearerAuthenticator,
+    ManagedTokenProvider,
+)
+from airbyte_cdk.sources.declarative.auth.managed_oauth import (
+    ManagedCredentials,
+    ManagedOauth2Authenticator,
+)
 from airbyte_cdk.sources.declarative.auth.oauth import (
     DeclarativeSingleUseRefreshTokenOauth2Authenticator,
 )
@@ -787,6 +797,7 @@ class ModelToComponentFactory:
         builder_request_deadline: Optional[float] = None,
     ):
         self._init_mappings()
+        self._managed_auth_policy: Optional[ManagedAuthPolicy] = None
         self._custom_components_trusted = custom_components_trusted
         self._limit_pages_fetched_per_slice = limit_pages_fetched_per_slice
         self._limit_slices_fetched = limit_slices_fetched
@@ -987,7 +998,81 @@ class ModelToComponentFactory:
         if isinstance(model, BaseModelWithDeprecations):
             self._collect_model_deprecations(model)
 
+        if self._managed_auth_policy is not None:
+            credentials = self._managed_auth_policy.credentials_for(model)
+            if credentials is not None:
+                return self._create_managed_authenticator(model, config, credentials)
         return component_constructor(model=model, config=config, **kwargs)
+
+    def install_managed_authentication(self, policy: ManagedAuthPolicy) -> None:
+        if self._managed_auth_policy is not None:
+            raise ValueError("Managed authentication has already been configured for this factory")
+        self._managed_auth_policy = policy
+        self._custom_components_trusted = False
+
+    def _create_managed_authenticator(
+        self, model: BaseModel, config: Config, credentials: ManagedCredentials
+    ) -> DeclarativeAuthenticator:
+        parameters = getattr(model, "parameters", None) or {}
+        provider = ManagedTokenProvider(ManagedOauth2Authenticator(credentials))
+        if isinstance(model, OAuthAuthenticatorModel):
+            return provider.authenticator
+        if isinstance(model, BearerAuthenticatorModel) or (
+            isinstance(model, SessionTokenAuthenticatorModel)
+            and model.request_authentication.type == "Bearer"
+        ):
+            return ManagedBearerAuthenticator(
+                config=config, token_provider=provider, parameters=parameters
+            )
+        template = None
+        if isinstance(model, SessionTokenAuthenticatorModel):
+            # Do not construct or run the manifest's login requester. The authority
+            # supplies the session token; retain the connector's approved formatting.
+            template = (
+                getattr(model.request_authentication, "api_token", None) or "{{ session_token }}"
+            )
+            stock = self.create_api_key_authenticator(
+                ApiKeyAuthenticatorModel(
+                    type="ApiKeyAuthenticator",
+                    api_token="",
+                    inject_into=model.request_authentication.inject_into,  # type: ignore[union-attr] # bearer is handled above
+                ),  # type: ignore[call-arg] # $parameters and header default to None
+                config,
+                token_provider=InterpolatedSessionTokenProvider(
+                    config=config,
+                    api_token=template,
+                    session_token_provider=provider,
+                    parameters=parameters,
+                ),
+            )
+        elif isinstance(model, ApiKeyAuthenticatorModel):
+            template = model.api_token
+            # The managed policy only allows a single config variable, optionally with literal
+            # prefix or suffix. Reuse the session token interpolator for this simple shape.
+            template = re.sub(
+                r"\{\{[^{}]+\}\}", "{{ session_token }}", template or "{{ session_token }}"
+            )
+            stock = self.create_api_key_authenticator(
+                model.copy(update={"api_token": ""}),
+                config,
+                token_provider=InterpolatedSessionTokenProvider(
+                    config=config,
+                    api_token=template,
+                    session_token_provider=provider,
+                    parameters=parameters,
+                ),
+            )
+        else:
+            raise ValueError("Unsupported managed authenticator")
+        return ManagedApiKeyAuthenticator(
+            request_option=stock.request_option,
+            token_provider=stock.token_provider,
+            config=config,
+            parameters=parameters,
+            managed=provider,
+            template=template,
+            template_parameters=parameters,
+        )
 
     def get_model_deprecations(self) -> List[ConnectorBuilderLogMessage]:
         """
@@ -1941,6 +2026,8 @@ class ModelToComponentFactory:
         # callable, so they honor the same `AIRBYTE_ENABLE_UNSAFE_CODE` gate as injected
         # `components.py` code. Manifests bundled in a published connector image are trusted and may
         # always use their bundled custom components.
+        if self._managed_auth_policy is not None:
+            raise ValueError("Custom code is not supported in a managed connector release")
         manifest_is_untrusted = not self._custom_components_trusted or bool(
             config.get(INJECTED_MANIFEST)
         )
@@ -5397,6 +5484,9 @@ class ModelToComponentFactory:
             rate_limited_authenticators=self._rate_limited_authenticators,
             builder_request_deadline=self._builder_request_deadline,
         )
+
+        if self._managed_auth_policy is not None:
+            substream_factory.install_managed_authentication(self._managed_auth_policy)
 
         return substream_factory.create_parent_stream_config(
             model=model, config=config, stream_name=stream_name, **kwargs

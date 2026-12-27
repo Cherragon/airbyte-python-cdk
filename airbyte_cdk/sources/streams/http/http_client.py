@@ -80,9 +80,15 @@ from airbyte_cdk.sources.streams.http.request_window_split_exception import (
 # authenticator there needing `HttpClient` (as the declarative one does) stays safe.
 from airbyte_cdk.sources.streams.http.requests_native_auth.protocols import (
     ResponseAwareAuthenticator,
+    TokenReplacingAuthenticator,
     TokenRotatingAuthenticator,
 )
 from airbyte_cdk.sources.streams.http.tcp_keepalive import TcpKeepaliveHTTPAdapter
+from airbyte_cdk.sources.streams.managed_request import (
+    ManagedRequestAuthenticator,
+    access_ends_before_retry,
+    managed_origin,
+)
 from airbyte_cdk.utils.airbyte_secrets_utils import _redact_secrets
 from airbyte_cdk.utils.constants import ENV_REQUEST_CACHE_PATH
 from airbyte_cdk.utils.stream_status_utils import (
@@ -204,13 +210,22 @@ class HttpClient:
         """
         self._name = name
         self._deadline = deadline
-        self._restrict_redirects_to_same_origin = restrict_redirects_to_same_origin
+        managed = isinstance(authenticator, ManagedRequestAuthenticator)
+        self._restrict_redirects_to_same_origin = restrict_redirects_to_same_origin or managed
+        # A cached request can serialize arbitrary custom credential headers and
+        # response echoes. Disable caching for managed authentication until the
+        # cache has a scoped, secret-free representation.
+        if managed and session is not None:
+            raise AirbyteTracedException(
+                message="Managed authentication requires the credential-aware HTTP transport.",
+                failure_type=FailureType.config_error,
+            )
         self._session_manages_deadline = session is None
         self._api_budget: APIBudget = api_budget or APIBudget(policies=[])
         if session:
             self._session = session
         else:
-            self._use_cache = use_cache
+            self._use_cache = use_cache and not managed
             self._session = self._request_session()
             if use_tcp_keepalive:
                 tcp_keepalive_adapter = TcpKeepaliveHTTPAdapter(
@@ -396,7 +411,10 @@ class HttpClient:
         max_retries = self._max_retries
         max_tries = max(0, max_retries) + 1
         max_time: float = self._max_time
-        before_wait = self._check_retry_wait if self._deadline is not None else None
+        waits_are_limited = self._deadline is not None or isinstance(
+            getattr(self._session, "auth", None), ManagedRequestAuthenticator
+        )
+        before_wait = self._check_retry_wait if waits_are_limited else None
         retry_options: Dict[str, Any] = {}
         send = self._send
         if retry_budget is not None:
@@ -522,9 +540,14 @@ class HttpClient:
                 )
 
     def _check_retry_wait(self, seconds: float) -> None:
-        assert self._deadline is not None
-        if seconds >= remaining_time(self._deadline):
+        if self._deadline is not None and seconds >= remaining_time(self._deadline):
             raise deadline_exceeded()
+        authenticator = getattr(self._session, "auth", None)
+        if (
+            isinstance(authenticator, ManagedRequestAuthenticator)
+            and seconds >= authenticator.credential_time_remaining()
+        ):
+            raise access_ends_before_retry()
 
     def _send(
         self,
@@ -542,6 +565,35 @@ class HttpClient:
             if hasattr(self._session, "auth") and isinstance(self._session.auth, AuthBase):
                 self._session.auth(request)
 
+        # The reserved config placeholder is not a credential. Only managed runtime
+        # requests need this check; ordinary connectors keep their original hot path.
+        if os.environ.get("AIRBYTE_MANAGED_CREDENTIALS_FILE"):
+            import base64
+
+            from airbyte_cdk.sources.streams.http.requests_native_auth.abstract_oauth import (
+                MANAGED_CREDENTIAL_PLACEHOLDER,
+            )
+
+            values: List[Union[str, bytes]] = [request.url or "", *request.headers.values()]
+            if isinstance(request.body, (str, bytes)):
+                values.append(request.body)
+            authorization = request.headers.get("Authorization", "")
+            if authorization.startswith("Basic "):
+                try:
+                    values.append(base64.b64decode(authorization[6:], validate=True))
+                except ValueError:
+                    pass
+            marker = MANAGED_CREDENTIAL_PLACEHOLDER
+            if any(
+                marker in urllib.parse.unquote(value)
+                if isinstance(value, str)
+                else marker.encode() in value
+                for value in values
+            ):
+                raise AirbyteTracedException(
+                    message="This request uses a managed account without an approved authenticator.",
+                    failure_type=FailureType.config_error,
+                )
         self._logger.debug(
             "Making outbound API request",
             extra={
@@ -666,6 +718,25 @@ class HttpClient:
         current = self._session.auth.get_auth_header().get("Authorization")  # type: ignore[union-attr]
         return current is not None and current != sent
 
+    def _can_replace_rejected_token(
+        self,
+        request: requests.PreparedRequest,
+        response: Optional[requests.Response],
+        error_resolution: ErrorResolution,
+    ) -> bool:
+        """Whether a failure is a request's first 401 and the authenticator can get another token.
+
+        Opted into by implementing `TokenReplacingAuthenticator`.
+        """
+        return (
+            error_resolution.response_action == ResponseAction.FAIL
+            and response is not None
+            and response.status_code == requests.codes.unauthorized
+            and request not in self._token_refresh_outcomes
+            and self._max_retries > 0
+            and isinstance(getattr(self._session, "auth", None), TokenReplacingAuthenticator)
+        )
+
     @staticmethod
     def _is_token_endpoint_rejection(error: requests.exceptions.RequestException) -> bool:
         """Whether the token endpoint answered with a 4xx other than 429, i.e. it rejected the credentials rather than failing transiently."""
@@ -676,6 +747,36 @@ class HttpClient:
             and response.status_code != 429
         )
 
+    def _describe_failure(
+        self,
+        request: requests.PreparedRequest,
+        response: Optional[requests.Response],
+        exc: Optional[requests.RequestException],
+    ) -> Tuple[str, str]:
+        """A short and a detailed description of a failed request, both without secrets."""
+        if response is not None:
+            failure = _redact_secrets(
+                f"'{request.method}' request to '{request.url}' failed with status code '{response.status_code}'"
+            )
+            detail = message_detail(
+                self._error_message_parser.parse_response_error_message,
+                response,
+                require_json=type(self._error_message_parser) is JsonErrorMessageParser,
+            )
+            excerpt = body_excerpt(response)
+            if detail:
+                internal_message = (
+                    f"{failure} and error message: '{detail}'. Response body: {excerpt}"
+                )
+                failure += f": {detail}"
+            else:
+                internal_message = f"{failure}. Response body: {excerpt}"
+        else:
+            failure = internal_message = _redact_secrets(
+                f"'{request.method}' request to '{request.url}' failed with exception: '{exc}'"
+            )
+        return failure, internal_message
+
     def _handle_error_resolution(
         self,
         response: Optional[requests.Response],
@@ -684,6 +785,12 @@ class HttpClient:
         error_resolution: ErrorResolution,
         exit_on_rate_limit: Optional[bool] = False,
     ) -> None:
+        if self._can_replace_rejected_token(request, response, error_resolution):
+            error_resolution = ErrorResolution(
+                ResponseAction.REFRESH_TOKEN_THEN_RETRY,
+                FailureType.transient_error,
+                error_resolution.error_message,
+            )
         handler_message = bounded_text(
             str(error_resolution.error_message or ""), HANDLER_MESSAGE_MAX_CHARS
         )
@@ -760,11 +867,20 @@ class HttpClient:
             if (
                 hasattr(self._session, "auth")
                 and self._session.auth is not None
-                and hasattr(self._session.auth, "refresh_and_set_access_token")
+                and (
+                    isinstance(self._session.auth, TokenReplacingAuthenticator)
+                    or hasattr(self._session.auth, "refresh_and_set_access_token")
+                )
             ):
                 self._token_refresh_outcomes[request] = False
                 try:
-                    if self._auth_header_changed_since(request):
+                    if isinstance(self._session.auth, TokenReplacingAuthenticator):
+                        # A redirect is followed with a copy of the request, which can hold a
+                        # newer token than the one the request started with.
+                        self._session.auth.replace_rejected_token(
+                            response.request if response is not None else request
+                        )
+                    elif self._auth_header_changed_since(request):
                         self._logger.info(
                             "OAuth token was already replaced since this request was sent; retrying with the current token without refreshing again."
                         )
@@ -775,6 +891,12 @@ class HttpClient:
                         )
                     self._token_refresh_outcomes[request] = True
                 except AirbyteTracedException as refresh_error:
+                    if isinstance(self._session.auth, TokenReplacingAuthenticator):
+                        # Without another token, a retry would only send the rejected one again. The
+                        # API may have rejected it for a reason of its own, which only it can name.
+                        self._logger.error(self._describe_failure(request, response, exc)[1])
+                        self._evict_key(request)
+                        raise
                     if refresh_error.failure_type == FailureType.config_error:
                         self._evict_key(request)
                         raise
@@ -808,27 +930,7 @@ class HttpClient:
                 )
 
         if error_resolution.response_action == ResponseAction.FAIL:
-            if response is not None:
-                failure = _redact_secrets(
-                    f"'{request.method}' request to '{request.url}' failed with status code '{response.status_code}'"
-                )
-                detail = message_detail(
-                    self._error_message_parser.parse_response_error_message,
-                    response,
-                    require_json=type(self._error_message_parser) is JsonErrorMessageParser,
-                )
-                excerpt = body_excerpt(response)
-                if detail:
-                    internal_message = (
-                        f"{failure} and error message: '{detail}'. Response body: {excerpt}"
-                    )
-                    failure += f": {detail}"
-                else:
-                    internal_message = f"{failure}. Response body: {excerpt}"
-            else:
-                failure = internal_message = _redact_secrets(
-                    f"'{request.method}' request to '{request.url}' failed with exception: '{exc}'"
-                )
+            failure, internal_message = self._describe_failure(request, response, exc)
             message = handler_message or failure
 
             self._logger.error(internal_message)
@@ -962,6 +1064,14 @@ class HttpClient:
         Prepares and sends request and return request and response objects.
         """
 
+        if (
+            isinstance(getattr(self._session, "auth", None), ManagedRequestAuthenticator)
+            and managed_origin(url) is None
+        ):
+            raise AirbyteTracedException(
+                message="Managed authentication requires a valid absolute HTTP endpoint.",
+                failure_type=FailureType.config_error,
+            )
         request: requests.PreparedRequest = self._create_prepared_request(
             http_method=http_method,
             url=url,

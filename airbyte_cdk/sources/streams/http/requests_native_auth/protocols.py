@@ -9,7 +9,7 @@ that is the end of the conversation. An authenticator managing a quota, or sever
 interchangeable credentials, needs more than that -- it has to learn what the server said, and
 it knows things about credential availability that the retry logic cannot work out on its own.
 
-These protocols are how it says so. Both are optional and dispatched structurally: `HttpClient`
+These protocols are how it says so. All are optional and dispatched structurally: `HttpClient`
 checks the authenticator against the protocol and skips one that does not satisfy it, so
 implementing one does not require inheriting from anything or importing the client.
 
@@ -59,4 +59,21 @@ class TokenRotatingAuthenticator(Protocol):
     """
 
     def has_alternative_token(self, request: requests.PreparedRequest) -> bool:
+        pass
+
+
+@runtime_checkable
+class TokenReplacingAuthenticator(Protocol):
+    """An authenticator whose token is issued elsewhere and can be replaced before it expires.
+
+    A 401 then does not mean that the login is bad: a newer token may already exist. `HttpClient`
+    asks for one and sends the request again, once per request, before the error handler's failure
+    applies.
+
+    Implementations must return only when the next request will use another token than the rejected
+    one, also when another stream already replaced it, and raise an `AirbyteTracedException`
+    otherwise.
+    """
+
+    def replace_rejected_token(self, request: requests.PreparedRequest) -> None:
         pass

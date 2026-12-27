@@ -67,7 +67,8 @@ def update_secrets(secrets: List[str]) -> None:
 def add_to_secrets(secret: str) -> None:
     """Add to the list of secrets to be replaced"""
     global __SECRETS_FROM_CONFIG
-    __SECRETS_FROM_CONFIG.append(secret)
+    if secret not in __SECRETS_FROM_CONFIG:
+        __SECRETS_FROM_CONFIG.append(secret)
 
 
 def filter_secrets(string: str) -> str:
