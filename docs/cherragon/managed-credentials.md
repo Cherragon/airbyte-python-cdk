@@ -93,7 +93,11 @@ A managed login is only sent to the origin of its approved requester. Redirects 
 
 ## Building the runtime
 
-The version must be plain `7.y.z`, because the platform and the runtime both compare it exactly. Upstream owns `7.53.0`, so Cherragon builds on that base count up from `7.53.100`. The image tag is the version, with `-r2`, `-r3` and so on for another build of the same version. Those builds report the same version, so only the digest tells them apart. Build in a clean clone of the commit:
+The version must be plain `7.y.z`, because the platform and the runtime both compare it exactly. Upstream owns `7.53.0`, so Cherragon builds on that base count up from `7.53.100`.
+
+**To publish it**, run the workflow "Cherragon runtime" (`.github/workflows/cherragon-runtime.yml`) from `main` with that version. It builds for amd64 and arm64, and pushes to `ghcr.io/cherragon/source-declarative-manifest` only when `publish` is ticked. Every run has its own tag. Two builds of one version report the same version, so only the digest tells them apart. The run ends with the digest to approve.
+
+**To build it on your machine**, use a clean clone of the commit:
 
 ```bash
 export VERSION=7.53.100 TAG=7.53.100-r3 SOURCE_DATE_EPOCH="$(git log -1 --pretty=%ct)"
@@ -104,6 +108,6 @@ docker buildx build --platform linux/arm64 --load \
   -t cherragon/source-declarative-manifest:"$TAG" .
 ```
 
-The digest depends on how the image reaches the cluster, so measure it there. `docker save … | ctr images import` keeps layers uncompressed and gives the digest in the archive's `index.json`. A push to a registry compresses the layers and gives another one.
+The digest depends on how the image reaches the cluster, so measure it there. `docker save … | ctr images import` keeps layers uncompressed and gives the digest in the archive's `index.json`. A push to a registry compresses the layers and gives another one, so a published runtime needs its own approval.
 
 Do not push a `v*` tag to this fork. It starts the publish workflow.

@@ -1,0 +1,113 @@
+# Publishes Cherragon's shared connector runtime to ghcr.io, for amd64 and arm64.
+#
+# - Only a person starts it, and only from main: Actions > Cherragon runtime > Run workflow.
+# - Without `publish` it builds the same image and pushes nothing.
+# - `docker-build-check.yml` already builds this image for pull requests.
+# - Every run has its own tag, so a published tag never changes.
+
+name: Cherragon runtime
+permissions: {}
+
+cache-mode: none
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "The version the runtime reports: 7.y.z with z of 100 or more, see docs/cherragon/managed-credentials.md"
+        type: string
+        required: true
+      publish:
+        description: "Push the image to ghcr.io"
+        type: boolean
+        default: false
+
+concurrency:
+  group: cherragon-runtime
+
+jobs:
+  runtime:
+    name: Shared connector runtime
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    env:
+      VERSION: ${{ inputs.version }}
+      IMAGE: ghcr.io/cherragon/source-declarative-manifest
+    steps:
+      # Airbyte and the runtime compare the version exactly, and 7.y.0 to 7.y.99 belong to Airbyte.
+      - name: Name this build
+        run: |
+          [[ "$VERSION" =~ ^7\.[0-9]+\.[1-9][0-9]{2,}$ ]] || { echo "::error::The version must be 7.y.z with z of 100 or more."; exit 1; }
+          echo "TAG=$VERSION-${GITHUB_SHA::12}-$GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" >> "$GITHUB_ENV"
+
+      - name: Checkout code
+        uses: actions/checkout@v4.4.0
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Build Python Package
+        uses: hynek/build-and-inspect-python-package@v2.18.0
+        env:
+          POETRY_DYNAMIC_VERSIONING_BYPASS: ${{ inputs.version }}
+
+      # Fails if the wheel has another version than the one asked for.
+      - name: Copy the wheel to dist
+        run: |
+          mkdir -p dist
+          cp "/tmp/baipp/dist/airbyte_cdk-$VERSION-py3-none-any.whl" dist/
+
+      # The QEMU and BuildKit images are the ones of `docker-build-check.yml`. Update them together.
+      - name: Set up QEMU for multi-platform builds
+        uses: docker/setup-qemu-action@v3.7.0
+        with:
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3-68@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
+          cache-image: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3.12.0
+        with:
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
+          cache-binary: false
+
+      - name: Log in to ghcr.io
+        if: inputs.publish
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+
+      - name: Build the image, and push it when asked to
+        id: build
+        uses: docker/build-push-action@v5.4.0
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: ${{ inputs.publish }}
+          tags: ${{ env.IMAGE }}:${{ env.TAG }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/Cherragon/airbyte-python-cdk
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ inputs.version }}
+
+      - name: Log out of ghcr.io
+        if: always() && inputs.publish
+        run: docker logout ghcr.io
+
+      - name: Say what was published
+        if: inputs.publish
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          {
+            echo "Approve this runtime in Airbyte's release inventory and in Context:"
+            echo
+            echo '```'
+            echo "$IMAGE:$VERSION@$DIGEST"
+            echo '```'
+            echo
+            echo "Pull it as \`$IMAGE:$TAG\`."
+          } >> "$GITHUB_STEP_SUMMARY"
