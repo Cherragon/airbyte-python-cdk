@@ -445,3 +445,80 @@ def test_malformed_discriminator_cannot_abort_catalogue_inspection(registry):
     assert [bool(item["options"]) for item in result["releases"]] == [True, False, True]
     assert "spec_schema_invalid" in result["releases"][1]["issues"]
     assert result["candidates"] == []
+
+
+def test_explicit_schema_dialects_are_validated_per_release(registry):
+    standard = "http://json-schema.org/draft-07/schema#"
+    unknown = "https://example.invalid/synthetic-schema"
+    cases = [
+        ("default", {"type": "object"}, None),
+        ("array", {"$schema": []}, "spec_schema_dialect_invalid"),
+        ("known", {"$schema": standard}, None),
+        ("known-https", {"$schema": "https://json-schema.org/draft-07/schema#"}, None),
+        ("object", {"$schema": {"dialect": standard}}, "spec_schema_dialect_invalid"),
+        ("integer", {"$schema": 7}, "spec_schema_dialect_invalid"),
+        ("null", {"$schema": None}, "spec_schema_dialect_invalid"),
+        ("empty", {"$schema": ""}, "spec_schema_dialect_invalid"),
+        ("malformed-uri", {"$schema": "https://[invalid"}, "spec_schema_dialect_invalid"),
+        ("unknown", {"$schema": unknown}, "spec_schema_dialect_unsupported"),
+        (
+            "nested-known-dialect-invalid-keyword",
+            {
+                "$schema": standard,
+                "properties": {
+                    "credential": {
+                        "$schema": "https://json-schema.org/draft/2020-12/schema",
+                        "minContains": "not-an-integer",
+                    }
+                },
+            },
+            "spec_schema_invalid",
+        ),
+        ("nested-invalid", {"properties": {"mode": {"$schema": []}}}, "spec_schema_invalid"),
+        (
+            "nested-unknown",
+            {
+                "properties": {
+                    "credential": {
+                        "type": "object",
+                        "airbyte_secret": True,
+                        "allOf": [{"properties": {"part": {"$schema": unknown, "type": "string"}}}],
+                    }
+                }
+            },
+            "spec_schema_dialect_unsupported",
+        ),
+        (
+            "schema-like-data",
+            {"default": {"$schema": unknown}, "properties": {"mode": {"$schema": standard}}},
+            None,
+        ),
+    ]
+    sources = []
+    for index, (name, schema, _) in enumerate(cases):
+        repository = f"airbyte/source-dialect-{index:02d}-{name}"
+        sources.append(
+            {
+                "dockerRepository": repository,
+                "dockerImageTag": "1.0.0",
+                "sourceDefinitionId": str(UUID(int=index + 1)),
+                "language": "python",
+                "spec": {"connectionSpecification": {"type": "object", **schema}},
+            }
+        )
+        registry.expect_request(f"/public/{repository}/1.0.0/metadata.yaml").respond_with_data(
+            status=404
+        )
+        _image_blob(registry, repository, "1.0.0", _oci_layer({}))
+
+    result = inspect_catalogue(catalogue={"sources": sources})
+    assert result["coverage"]["releasesDiscovered"] == len(cases)
+    assert result["candidates"] == []
+    assert unknown not in json.dumps(result)
+    for release, source, (_, _, reason) in zip(result["releases"], sources, cases, strict=True):
+        assert release["specSha256"] == catalogue.canonical_sha256(source["spec"])
+        if reason is None:
+            assert release["options"]
+        else:
+            assert reason in release["issues"]
+            assert release["options"] == []

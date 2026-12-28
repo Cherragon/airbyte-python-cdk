@@ -15,7 +15,6 @@ from uuid import UUID
 from jinja2 import TemplateError
 from jsonschema.exceptions import SchemaError, UnknownType
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
-from jsonschema.validators import validator_for
 from pydantic.v1 import ValidationError
 from referencing.exceptions import Unresolvable
 
@@ -52,7 +51,12 @@ from airbyte_cdk.cli.connector_qualification.profiles import (
     candidate,
     canonical_sha256,
 )
-from airbyte_cdk.cli.connector_qualification.schema import include_manifest_options, schema_options
+from airbyte_cdk.cli.connector_qualification.schema import (
+    SchemaDialectError,
+    include_manifest_options,
+    schema_options,
+    validate_connection_schema,
+)
 from airbyte_cdk.sources.declarative.auth.managed_auth_policy import ManagedAuthPolicy
 from airbyte_cdk.sources.declarative.auth.managed_oauth import ManagedCredentialsError
 from airbyte_cdk.sources.declarative.concurrent_declarative_source import (
@@ -356,11 +360,13 @@ class CatalogueInspector:
             spec_sha = None
             issues.append("spec_hash_unsupported")
         try:
-            schema = spec["connectionSpecification"]
-            validator_for(schema).check_schema(schema)
+            schema = validate_connection_schema(spec["connectionSpecification"])
             options = schema_options(schema)
             if manifest is not None:
                 options = include_manifest_options(options, manifest)
+        except SchemaDialectError as error:
+            issues.append(str(error))
+            return report
         except (SchemaError, UnknownType):
             issues.append("spec_schema_invalid")
             return report

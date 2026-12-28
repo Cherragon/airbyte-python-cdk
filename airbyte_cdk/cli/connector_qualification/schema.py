@@ -5,16 +5,86 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 from typing import Any
 
+from jsonschema.protocols import Validator
 from jsonschema.validators import validator_for
+from referencing.jsonschema import specification_with
 
 from airbyte_cdk.cli.connector_qualification.artifacts import InspectionError
 from airbyte_cdk.cli.connector_qualification.profiles import Scalar, pointer
 from airbyte_cdk.sources.utils.schema_helpers import NO_EXTERNAL_SCHEMA_RETRIEVAL
 
 MAX_OPTIONS = 64
+_DRAFT_07_HTTPS = "https://json-schema.org/draft-07/schema"
+_DRAFT_07_ID = "http://json-schema.org/draft-07/schema#"
+
+
+class SchemaDialectError(InspectionError):
+    """The release declared an invalid or unsupported JSON Schema dialect."""
+
+
+def _canonical_dialect(dialect: str) -> str:
+    if dialect.removesuffix("#") == _DRAFT_07_HTTPS:
+        return _DRAFT_07_ID
+    return dialect
+
+
+def _normalize_declared_dialect(schema: dict[str, Any]) -> None:
+    dialect = schema.get("$schema")
+    if isinstance(dialect, str):
+        schema["$schema"] = _canonical_dialect(dialect)
+
+
+def _validator_type(schema: dict[str, Any]) -> type[Validator]:
+    if "$schema" not in schema:
+        default: type[Validator] = validator_for(schema)
+        return default
+    dialect = schema["$schema"]
+    if not isinstance(dialect, str) or not dialect.strip():
+        raise SchemaDialectError("spec_schema_dialect_invalid")
+    try:
+        validator: type[Validator] | None = validator_for(
+            {"$schema": _canonical_dialect(dialect)}, default=None
+        )
+    except ValueError:
+        # jsonschema normalizes the explicit dialect as a URI.
+        raise SchemaDialectError("spec_schema_dialect_invalid") from None
+    if validator is None:
+        raise SchemaDialectError("spec_schema_dialect_unsupported")
+    return validator
+
+
+def schema_validator(schema: dict[str, Any]) -> Validator:
+    return _validator_type(schema)(schema, registry=NO_EXTERNAL_SCHEMA_RETRIEVAL)
+
+
+def validate_connection_schema(schema: dict[str, Any]) -> dict[str, Any]:
+    """Return a checked validation view without changing the published spec."""
+    validator = _validator_type(schema)
+    validator.check_schema(schema)
+    schema = deepcopy(schema)
+    _normalize_declared_dialect(schema)
+
+    # Traverse actual schema resources using the draft's keyword definitions.
+    # Other objects, such as defaults and examples, are data.
+    pending = [(schema, specification_with(validator.META_SCHEMA["$schema"]))]
+    while pending:
+        parent, inherited = pending.pop()
+        for child in inherited.subresources_of(parent):
+            if not isinstance(child, dict):
+                continue
+            specification = inherited
+            if "$schema" in child:
+                child_validator = _validator_type(child)
+                specification = specification_with(child_validator.META_SCHEMA["$schema"])
+                if specification != inherited:
+                    child_validator.check_schema(child)
+                _normalize_declared_dialect(child)
+            pending.append((child, specification))
+    return schema
 
 
 @dataclass(frozen=True)
@@ -35,9 +105,7 @@ class AuthOption:
             constraints = self.fields[location]
             # Only validate the scalar discriminator. Other required values are
             # provided by Platform when an operator configures the connector.
-            if not validator_for(constraints)(
-                constraints, registry=NO_EXTERNAL_SCHEMA_RETRIEVAL
-            ).is_valid(value):
+            if not schema_validator(constraints).is_valid(value):
                 return False
         return True
 
@@ -206,9 +274,7 @@ def include_manifest_options(
                 allowed = (
                     field is not None
                     and not option.ambiguous
-                    and validator_for(field)(field, registry=NO_EXTERNAL_SCHEMA_RETRIEVAL).is_valid(
-                        key
-                    )
+                    and schema_validator(field).is_valid(key)
                 )
                 expanded.append(
                     AuthOption(

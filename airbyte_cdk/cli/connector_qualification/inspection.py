@@ -9,7 +9,6 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from jinja2 import Environment, nodes
-from jsonschema.validators import validator_for
 from packaging.version import InvalidVersion, Version
 from pydantic.v1 import BaseModel
 
@@ -23,7 +22,7 @@ from airbyte_cdk.cli.connector_qualification.profiles import (
     pointer,
     pointer_parts,
 )
-from airbyte_cdk.cli.connector_qualification.schema import AuthOption
+from airbyte_cdk.cli.connector_qualification.schema import AuthOption, schema_validator
 from airbyte_cdk.sources.declarative.auth.managed_auth_policy import (
     ManagedAuthPolicy,
     unchanged_managed_config,
@@ -39,7 +38,6 @@ from airbyte_cdk.sources.streams.http.requests_native_auth.abstract_oauth import
     MANAGED_CREDENTIAL_PLACEHOLDER,
 )
 from airbyte_cdk.sources.streams.managed_request import managed_origin
-from airbyte_cdk.sources.utils.schema_helpers import NO_EXTERNAL_SCHEMA_RETRIEVAL
 
 
 def classify(
@@ -165,8 +163,7 @@ def profile_matches(profile: CredentialProfile, option: AuthOption) -> bool:
     profile.validate_contract()
     for location, example in profile.material_validation_values.items():
         constraints = option.fields[location]
-        validator = validator_for(constraints)(constraints, registry=NO_EXTERNAL_SCHEMA_RETRIEVAL)
-        if not validator.is_valid(example):
+        if not schema_validator(constraints).is_valid(example):
             raise ProfileValidationError("profile_object_validation_value_schema_mismatch")
     return True
 
