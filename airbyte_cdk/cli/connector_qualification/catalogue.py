@@ -13,8 +13,9 @@ from typing import Any
 from uuid import UUID
 
 from jinja2 import TemplateError
-from jsonschema.exceptions import SchemaError
+from jsonschema.exceptions import SchemaError, UnknownType
 from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
+from jsonschema.validators import validator_for
 from pydantic.v1 import ValidationError
 from referencing.exceptions import Unresolvable
 
@@ -37,6 +38,7 @@ from airbyte_cdk.cli.connector_qualification.artifacts import (
 )
 from airbyte_cdk.cli.connector_qualification.inspection import (
     classify,
+    derive_oauth_profile,
     managed_paths,
     profile_matches,
     selector_config,
@@ -44,6 +46,8 @@ from airbyte_cdk.cli.connector_qualification.inspection import (
 from airbyte_cdk.cli.connector_qualification.profiles import (
     DIGEST_PATTERN,
     CredentialProfile,
+    OAuthCapability,
+    ProfileValidationError,
     RuntimeRelease,
     candidate,
     canonical_sha256,
@@ -191,7 +195,7 @@ def _base_cdk(metadata: Mapping[str, Any]) -> str | None:
 
 
 def _profile_failure(error: Exception) -> str:
-    if isinstance(error, InspectionError):
+    if isinstance(error, (InspectionError, ProfileValidationError)):
         return str(error)
     if isinstance(error, ManagedCredentialsError):
         # ManagedAuthPolicy emits fixed, secret-free internal diagnostics.
@@ -206,6 +210,7 @@ _PROFILE_ERRORS = (
     ValidationError,
     TemplateError,
     SchemaError,
+    UnknownType,
     Unresolvable,
     AirbyteTracedException,
 )
@@ -216,6 +221,7 @@ class CatalogueInspector:
         self,
         profiles: Iterable[CredentialProfile],
         runtime: RuntimeRelease | None,
+        oauth_capabilities: Iterable[OAuthCapability],
         cache: ContentCache,
         channel: str,
     ):
@@ -223,6 +229,7 @@ class CatalogueInspector:
         for profile in sorted(profiles, key=lambda value: value.id):
             self.profiles[profile.source_definition_id].append(profile)
         self.runtime = runtime
+        self.oauth_capabilities = tuple(oauth_capabilities)
         self.cache = cache
         self.channel = channel
         self.manifest_schema = get_declarative_component_schema()
@@ -251,6 +258,12 @@ class CatalogueInspector:
         report["definitionId"] = definition_id
         report["implementation"] = implementation
         profiles = self.profiles.get(definition_id or "", [])
+        allowed_hosts = _allowed_hosts(entry)
+        applicable_capabilities = [
+            capability
+            for capability in self.oauth_capabilities
+            if allowed_hosts.intersection(capability.hosts)
+        ]
 
         metadata = entry
         try:
@@ -294,7 +307,10 @@ class CatalogueInspector:
 
             # Only candidate releases require the extra OCI layer reads. Other
             # entries can still report what their versioned manifest declares.
-            if image_doc is not None and any(p.mode == "RENEWABLE_TOKEN" for p in profiles):
+            if image_doc is not None and (
+                any(p.mode == "RENEWABLE_TOKEN" for p in profiles)
+                or (self.runtime is not None and applicable_capabilities)
+            ):
                 try:
                     extracted = image.read_file(image_doc, MANIFEST_PATH)
                     if published is not None and extracted != published:
@@ -340,17 +356,23 @@ class CatalogueInspector:
             spec_sha = None
             issues.append("spec_hash_unsupported")
         try:
-            options = schema_options(spec["connectionSpecification"])
+            schema = spec["connectionSpecification"]
+            validator_for(schema).check_schema(schema)
+            options = schema_options(schema)
             if manifest is not None:
                 options = include_manifest_options(options, manifest)
-        except (InspectionError, RecursionError, Unresolvable, SchemaError):
+        except (SchemaError, UnknownType):
+            issues.append("spec_schema_invalid")
+            return report
+        except (InspectionError, RecursionError, Unresolvable):
             issues.append("schema_auth_inspection_unsupported")
             return report
         if not options:
             issues.append("schema_auth_options_conflict")
             return report
 
-        advanced_auth = spec.get("advanced_auth") or spec.get("advancedAuth")
+        advertised = spec.get("advanced_auth") or spec.get("advancedAuth")
+        advanced_auth = advertised if isinstance(advertised, dict) else {}
         for option in options:
             types: set[str] = set()
             auth_issue = None
@@ -361,9 +383,7 @@ class CatalogueInspector:
                     )
                 except _PROFILE_ERRORS:
                     auth_issue = "manifest_selector_unresolved"
-            category = classify(
-                option, types, advanced_auth if isinstance(advanced_auth, dict) else {}
-            )
+            category = classify(option, types, advanced_auth)
             option_report: dict[str, Any] = {
                 "selectors": option.selectors,
                 "classification": category,
@@ -377,10 +397,39 @@ class CatalogueInspector:
             if category == "no_auth":
                 option_report["status"] = "unmanaged"
                 continue
+            matches = []
             for profile in profiles:
                 try:
-                    if not profile_matches(profile, option):
-                        continue
+                    if profile_matches(profile, option):
+                        matches.append(profile)
+                except _PROFILE_ERRORS as error:
+                    option_report["unsupported"].append(_profile_failure(error))
+
+            if (
+                not matches
+                and not option_report["unsupported"]
+                and category == "oauth"
+                and definition_id
+                and applicable_capabilities
+            ):
+                try:
+                    if manifest is None or not verified_manifest_sha:
+                        raise InspectionError("renewable_runtime_or_original_manifest_unverified")
+                    matches.append(
+                        derive_oauth_profile(
+                            definition_id=definition_id,
+                            manifest=manifest,
+                            option=option,
+                            advanced_auth=advanced_auth,
+                            capabilities=applicable_capabilities,
+                            hosts=allowed_hosts,
+                        )
+                    )
+                except _PROFILE_ERRORS as error:
+                    option_report["unsupported"].append(_profile_failure(error))
+
+            for profile in matches:
+                try:
                     if (
                         not source_digest
                         or not spec_sha
@@ -396,9 +445,7 @@ class CatalogueInspector:
                             raise InspectionError(
                                 "renewable_runtime_or_original_manifest_unverified"
                             )
-                        paths = managed_paths(
-                            manifest, profile, runtime.version, _allowed_hosts(entry)
-                        )
+                        paths = managed_paths(manifest, profile, runtime.version, allowed_hosts)
                     record = candidate(
                         profile,
                         release.image,
@@ -438,6 +485,7 @@ def inspect_catalogue(
     catalogue: dict[str, Any] | None = None,
     profiles: Iterable[CredentialProfile] = (),
     runtime: RuntimeRelease | None = None,
+    oauth_capabilities: Iterable[OAuthCapability] = (),
     pins: Iterable[str] = (),
     cache: Path | None = None,
     workers: int = 8,
@@ -456,7 +504,9 @@ def inspect_catalogue(
         )
     )
     releases, unknown = discover(snapshot, pins)
-    inspector = CatalogueInspector(profiles, runtime, ContentCache(cache), channel)
+    inspector = CatalogueInspector(
+        profiles, runtime, oauth_capabilities, ContentCache(cache), channel
+    )
     with ThreadPoolExecutor(max_workers=workers) as pool:
         reports = list(pool.map(inspector.inspect, releases))
     counts: Counter[str] = Counter()

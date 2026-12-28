@@ -36,7 +36,22 @@ Omit `--previous` on the first run. On later runs, `changes.requalify` identifie
 
 Each candidate uses schema version 1 with the typed `profile`, `connector` and `runtime` records, exact `selectors`, `status: candidate` and `evidence: inspected`. Renewable records carry an approved-path proposal using resolved JSON Pointers such as `/streams/0/retriever/requester/authenticator/authenticators/Client`. Material candidates use the original connector image and carry a null runtime. The Platform validator and operator approval workflow consume these records. The active Platform inventory has a separate schema.
 
-Known Account bindings come from the supplied Platform profiles. Static candidates retain typed string, JSON string and JSON object material. Renewable eligibility is limited to auth models already supported by the managed request path, a compatible pinned runtime, and an exact release host allowlist. Inactive or unknown selector branches, extra credential material, unsupported custom or dynamic execution, unverified native renewal, and unverified image artifacts are reported with reasons. A managed config migration must leave the submitted config unchanged. Legacy transport parameter selection still follows the original connector and the Platform's existing profile limits. Floating-point or supplementary Unicode values outside the verified Platform hash encoding surface produce explicit hash exceptions.
+Reviewed Account bindings come from the supplied Platform profiles. For sources without a matching reviewed profile, `--account-capabilities` enables automatic OAuth profile derivation using a versioned description of the relevant installed Account provider policy. The file contains public policy values and no account configuration or secrets.
+
+```yaml
+schemaVersion: 1
+oauth:
+  - provider: example-provider
+    kind: oauth
+    part: value
+    hosts: [api.example.invalid]
+    tokenEndpoints: [https://account.example.invalid/oauth/token]
+    allowedScopes: [data.read]
+```
+
+Derivation uses the selected manifest authenticator's three direct schema field references, the source's explicit OAuth scopes, and the installed provider contract. It pins the selectors, validates the credential object reset, and verifies the initial provider origin. A fixed HTTPS authority or one complete origin lookup pinned by a profile constant can qualify. Unproven OAuth mappings stay visible with a reason. Other credential families use reviewed Platform profiles.
+
+Static candidates retain typed string, JSON string and JSON object material. Renewable eligibility is limited to auth models already supported by the managed request path, a compatible pinned runtime, and an exact release host allowlist. Inactive or unknown selector branches, extra credential material, unsupported custom or dynamic execution, unverified native renewal, and unverified image artifacts are reported with reasons. A managed config migration must leave the submitted config unchanged. Legacy transport parameter selection still follows the original connector and the Platform's existing profile limits. Floating-point or supplementary Unicode values outside the verified Platform hash encoding surface produce explicit hash exceptions.
 
 ## Verify the implementation
 
@@ -44,4 +59,8 @@ Known Account bindings come from the supplied Platform profiles. Static candidat
 make test TESTS='unit_tests/cli/connector_qualification unit_tests/sources/declarative/auth/test_managed_oauth.py unit_tests/sources/declarative/auth/test_selective_authenticator.py'
 ```
 
-The tests use the original Gmail 1.0.2 release manifest (SHA-256 `8df73145a5c1b0c6f1995fdabdc3a595cb90a849ecf82a5dd80ed46e0a716ef0`) and its official specification with synthetic provider responses and local Account token vending. They exercise CHECK, DISCOVER, and two-page READ with a rejected access token renewed between sends. The test vectors cover Platform's Kotlin profile and approval hashes. The catalogue test serves 300 synthetic releases with registry failures to check complete reporting. Record these focused fixture results separately from public registry inspection, live-provider evidence, and operator approval.
+The tests use the original Gmail 1.0.2 release manifest (SHA-256 `8df73145a5c1b0c6f1995fdabdc3a595cb90a849ecf82a5dd80ed46e0a716ef0`) and its official specification with synthetic provider responses and local Account token vending. They exercise CHECK, DISCOVER, and two-page READ with a rejected access token renewed between sends. The test vectors cover Platform's Kotlin profile and approval hashes. The catalogue test serves 300 synthetic releases with registry failures to check complete reporting.
+
+Add `--qualify-fixtures` to the catalogue command when running from this checkout. It runs the existing pytest CHECK, DISCOVER and READ fixture for the matching Gmail release, profile and selected auth surface. The report records the exact candidate hash, tested source and fixture hashes, pytest node, phase outcomes and execution environment. Its local-source evidence reports `runtimeImageExecuted: false` and `realProviderAccessed: false`. Candidate artifacts retain the `inspected` evidence expected at this stage.
+
+Pass the last report with `--previous` to reuse unchanged passing fixture evidence. A change to the candidate, source or fixture invalidates the earlier evidence. The report indicates failed or unavailable fixtures and stale evidence, and runs the applicable changed fixtures. Operator approval remains a separate step.

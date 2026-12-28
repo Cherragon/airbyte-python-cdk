@@ -19,7 +19,12 @@ from airbyte_cdk.cli.connector_qualification.artifacts import (
     read_yaml,
 )
 from airbyte_cdk.cli.connector_qualification.catalogue import inspect_catalogue
-from airbyte_cdk.cli.connector_qualification.profiles import CredentialProfile, RuntimeRelease
+from airbyte_cdk.cli.connector_qualification.evidence import qualify_fixtures
+from airbyte_cdk.cli.connector_qualification.profiles import (
+    AccountCapabilities,
+    CredentialProfile,
+    RuntimeRelease,
+)
 
 
 def _bounded(path: Path, limit: int) -> bytes:
@@ -46,12 +51,22 @@ def main(argv: Sequence[str] | None = None) -> None:
         default=[],
         help="Platform CredentialProfile YAML containing known Account bindings.",
     )
+    parser.add_argument(
+        "--account-capabilities",
+        type=Path,
+        help="Public, versioned description of installed Account OAuth capabilities (YAML).",
+    )
     parser.add_argument("--runtime", type=Path, help="Exact Platform ManagedRuntimeRelease JSON.")
     parser.add_argument(
         "--cache", type=Path, help="Directory for digest-verified public OCI content."
     )
     parser.add_argument(
         "--previous", type=Path, help="Compare candidates against a previous report."
+    )
+    parser.add_argument(
+        "--qualify-fixtures",
+        action="store_true",
+        help="Run applicable, version-bound pytest fixtures in this source checkout.",
     )
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--output", type=Path, help="Write JSON atomically to this path.")
@@ -68,11 +83,20 @@ def main(argv: Sequence[str] | None = None) -> None:
                 other = profiles.setdefault(profile.id, profile)
                 if other.document() != profile.document():
                     raise InspectionError("conflicting_profile_id")
+        capabilities = (
+            AccountCapabilities.parse_obj(
+                read_yaml(_bounded(args.account_capabilities, MAX_DOCUMENT))
+            )
+            if args.account_capabilities
+            else None
+        )
+        previous = read_json(_bounded(args.previous, MAX_CATALOGUE)) if args.previous else None
         report = inspect_catalogue(
             catalogue=read_json(_bounded(args.catalogue, MAX_CATALOGUE))
             if args.catalogue
             else None,
             profiles=profiles.values(),
+            oauth_capabilities=capabilities.oauth if capabilities else (),
             runtime=RuntimeRelease.parse_raw(_bounded(args.runtime, MAX_DOCUMENT))
             if args.runtime
             else None,
@@ -80,8 +104,10 @@ def main(argv: Sequence[str] | None = None) -> None:
             cache=args.cache,
             workers=args.workers,
             channel=args.registry,
-            previous=read_json(_bounded(args.previous, MAX_CATALOGUE)) if args.previous else None,
+            previous=previous,
         )
+        if args.qualify_fixtures:
+            qualify_fixtures(report, previous=previous)
         encoded = (
             json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n"
         )

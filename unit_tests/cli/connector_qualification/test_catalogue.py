@@ -135,6 +135,125 @@ def test_gmail_candidates_match_exact_artifacts_and_report_service_auth(registry
     assert "pinned_release_digest_mismatch" in pinned_mismatch["releases"][0]["issues"]
 
 
+def test_unpinned_origin_has_no_managed_candidate(registry):
+    from airbyte_cdk.cli.connector_qualification.artifacts import read_yaml
+
+    repository = "airbyte/source-gmail"
+    document = read_yaml(GMAIL_MANIFEST.read_bytes())
+    document["definitions"]["base_requester"]["url_base"] = (
+        "{{ config.get('endpoint', 'https://gmail.googleapis.com/gmail/v1/users/me/') }}"
+    )
+    manifest = json.dumps(document).encode()
+    registry.expect_request(f"/public/{repository}/1.0.2/metadata.yaml").respond_with_data(
+        GMAIL_METADATA
+    )
+    registry.expect_request(f"/public/{repository}/1.0.2/manifest.yaml").respond_with_data(manifest)
+    _image_blob(registry, repository, "1.0.2", _oci_layer({MANIFEST_PATH: manifest}))
+    entry = {
+        "dockerRepository": repository,
+        "dockerImageTag": "1.0.2",
+        "sourceDefinitionId": VECTOR["connector"]["definitionId"],
+        "language": "manifest-only",
+        "allowedHosts": {"hosts": ["gmail.googleapis.com"]},
+        "spec": GMAIL_SPEC,
+    }
+    result = inspect_catalogue(
+        catalogue={"sources": [entry]},
+        profiles=[CredentialProfile.parse_obj(VECTOR["profile"])],
+        runtime=RuntimeRelease.parse_obj(VECTOR["runtime"]),
+    )
+    (release,) = result["releases"]
+    assert release["manifestEvidence"] == "oci_digest"
+    assert release["options"][0]["unsupported"] == ["provider_origin_unpinned"]
+    assert result["candidates"] == []
+    assert all(request.method == "GET" for request, _ in registry.log)
+
+
+def test_unprofiled_oauth_connector_uses_explicit_account_capability(registry, tmp_path):
+    from airbyte_cdk.cli.connector_qualification.artifacts import read_yaml
+    from airbyte_cdk.cli.connector_qualification.inspection import derive_oauth_profile
+    from airbyte_cdk.cli.connector_qualification.profiles import OAuthCapability
+    from airbyte_cdk.cli.connector_qualification.schema import schema_options
+    from airbyte_cdk.sources.declarative.concurrent_declarative_source import resolve_manifest
+
+    repository = "airbyte/source-explicit-oauth-fixture"
+    definition_id = str(UUID(int=994))
+    manifest = GMAIL_MANIFEST.read_bytes()
+    release_metadata = GMAIL_METADATA.replace(b"airbyte/source-gmail", repository.encode()).replace(
+        VECTOR["connector"]["definitionId"].encode(), definition_id.encode()
+    )
+    registry.expect_request(f"/public/{repository}/1.0.2/metadata.yaml").respond_with_data(
+        release_metadata
+    )
+    registry.expect_request(f"/public/{repository}/1.0.2/manifest.yaml").respond_with_data(manifest)
+    _image_blob(registry, repository, "1.0.2", _oci_layer({MANIFEST_PATH: manifest}))
+    entry = {
+        "dockerRepository": repository,
+        "dockerImageTag": "1.0.2",
+        "sourceDefinitionId": definition_id,
+        "language": "manifest-only",
+        "allowedHosts": {"hosts": ["gmail.googleapis.com"]},
+        "spec": GMAIL_SPEC,
+    }
+    capability = OAuthCapability.parse_obj(
+        {
+            "provider": "fixture-google",
+            "kind": "oauth",
+            "part": "value",
+            "hosts": ["gmail.googleapis.com"],
+            "tokenEndpoints": ["https://accounts.google.com/o/oauth2/token"],
+            "allowedScopes": ["https://www.googleapis.com/auth/gmail.modify"],
+        }
+    )
+    request = {
+        "catalogue": {"sources": [entry]},
+        "runtime": RuntimeRelease.parse_obj(VECTOR["runtime"]),
+        "cache": tmp_path,
+    }
+    first = inspect_catalogue(**request, oauth_capabilities=[capability])
+    assert first == inspect_catalogue(**request, oauth_capabilities=[capability])
+    (derived,) = first["candidates"]
+    assert derived["profile"]["provider"] == "fixture-google"
+    assert derived["profile"]["sourceDefinitionId"] == definition_id
+    assert derived["connector"]["sourceImage"] == f"{repository}:1.0.2"
+    assert derived["profile"]["secretFields"] == VECTOR["profile"]["secretFields"]
+    assert derived["profile"]["resetFields"] == ["/credentials"]
+    assert derived["profile"]["requiredScopes"] == capability.allowed_scopes
+    assert derived["connector"]["authenticators"] == VECTOR["connector"]["authenticators"]
+    assert derived["selectors"] == {"/credentials/auth_type": "Client"}
+
+    unknown = capability.copy(update={"hosts": ["other.example.invalid"]})
+    assert inspect_catalogue(**request, oauth_capabilities=[unknown])["candidates"] == []
+    ambiguous = capability.copy(update={"provider": "other-google"})
+    assert (
+        inspect_catalogue(**request, oauth_capabilities=[capability, ambiguous])["candidates"] == []
+    )
+    narrower = capability.copy(
+        update={"allowed_scopes": ["https://www.googleapis.com/auth/gmail.readonly"]}
+    )
+    assert inspect_catalogue(**request, oauth_capabilities=[narrower])["candidates"] == []
+    reviewed = CredentialProfile.parse_obj(VECTOR["profile"]).copy(
+        update={"source_definition_id": definition_id}
+    )
+    with_reviewed = inspect_catalogue(
+        **request, profiles=[reviewed], oauth_capabilities=[capability]
+    )
+    assert [record["profile"]["id"] for record in with_reviewed["candidates"]] == [reviewed.id]
+
+    invalid = read_yaml(manifest)
+    login = invalid["definitions"]["oauth_authenticator"]
+    login["client_id"] = login["refresh_token"]
+    with pytest.raises(InspectionError, match="oauth_authenticator_mapping_unproven"):
+        derive_oauth_profile(
+            definition_id=definition_id,
+            manifest=resolve_manifest(invalid),
+            option=schema_options(GMAIL_SPEC["connectionSpecification"])[0],
+            advanced_auth=GMAIL_SPEC["advanced_auth"],
+            capabilities=[capability],
+            hosts={"gmail.googleapis.com"},
+        )
+
+
 def test_native_typed_material_candidates_and_unknown_connector_remain_visible(registry):
     profiles = []
     sources = []
@@ -180,6 +299,11 @@ def test_native_typed_material_candidates_and_unknown_connector_remain_visible(r
                     "mode": "MATERIAL",
                     "secretFields": {"/" + field: "value"},
                     "materialFieldTypes": {"/" + field: material_type},
+                    **(
+                        {"materialValidationValues": {"/" + field: {"type": "service_account"}}}
+                        if material_type == "OBJECT"
+                        else {}
+                    ),
                 }
             )
         )
@@ -208,6 +332,14 @@ def test_native_typed_material_candidates_and_unknown_connector_remain_visible(r
         assert record["runtime"] is None
         assert "manifestSha256" not in record["connector"]
         assert "authenticators" not in record["connector"]
+
+    profiles[-1] = profiles[-1].copy(update={"material_validation_values": {}})
+    invalid = inspect_catalogue(catalogue={"sources": sources}, profiles=profiles)
+    assert len(invalid["candidates"]) == 2
+    assert (
+        "profile_object_validation_value_required"
+        in invalid["releases"][2]["options"][0]["unsupported"]
+    )
 
 
 def test_representative_catalogue_scale_preserves_every_unreachable_release(registry):
@@ -275,3 +407,41 @@ def test_versioned_pin_uses_the_exact_older_native_spec(registry):
     assert release["definitionId"] == definition
     assert release["sourceDigest"] == digest
     assert release["specSha256"] == catalogue.canonical_sha256(spec)
+
+
+def test_malformed_discriminator_cannot_abort_catalogue_inspection(registry):
+    sources = []
+    for index in range(3):
+        repository = f"airbyte/source-schema-{index}"
+        schema = {
+            "type": "object",
+            "properties": {"token": {"type": "string", "airbyte_secret": True}},
+        }
+        if index == 1:
+            schema["properties"]["auth"] = {
+                "oneOf": [
+                    {
+                        "properties": {
+                            "mode": {"type": "not-a-json-type", "const": "token"},
+                            "secret": {"type": "string", "airbyte_secret": True},
+                        }
+                    }
+                ]
+            }
+        sources.append(
+            {
+                "dockerRepository": repository,
+                "dockerImageTag": "1.0.0",
+                "sourceDefinitionId": str(UUID(int=index + 1)),
+                "language": "python",
+                "spec": {"connectionSpecification": schema},
+            }
+        )
+        registry.expect_request(f"/public/{repository}/1.0.0/metadata.yaml").respond_with_data(
+            status=404
+        )
+        _image_blob(registry, repository, "1.0.0", _oci_layer({}))
+    result = inspect_catalogue(catalogue={"sources": sources})
+    assert [bool(item["options"]) for item in result["releases"]] == [True, False, True]
+    assert "spec_schema_invalid" in result["releases"][1]["issues"]
+    assert result["candidates"] == []

@@ -5,6 +5,8 @@
 import json
 from pathlib import Path
 
+import pytest
+
 from airbyte_cdk.cli.connector_qualification.profiles import (
     CredentialProfile,
     RuntimeRelease,
@@ -124,3 +126,43 @@ def test_native_reuses_explicit_tunnel_policy_without_replacing_tls_behavior():
     assert [entry.selectors for entry in options if profile_matches(profile, entry)] == [
         {"/ssl_mode/mode": "require", "/tunnel/mode": "direct"}
     ]
+
+
+def test_only_literal_or_profile_pinned_direct_origins_qualify():
+    from airbyte_cdk.cli.connector_qualification.artifacts import InspectionError
+    from airbyte_cdk.cli.connector_qualification.inspection import managed_paths
+
+    profile = CredentialProfile.parse_obj(
+        {
+            "id": "oauth-origin",
+            "sourceDefinitionId": "10000000-0000-4000-8000-000000000001",
+            "provider": "synthetic",
+            "kind": "oauth",
+            "mode": "RENEWABLE_TOKEN",
+            "secretFields": {"/refresh_token": "value"},
+        }
+    )
+    requester = {
+        "type": "HttpRequester",
+        "url": "https://api.example.invalid/{{ stream_slice.path }}",
+        "authenticator": {
+            "type": "OAuthAuthenticator",
+            "refresh_token": "{{ config['refresh_token'] }}",
+        },
+    }
+    manifest = {"version": "6.5.0", "streams": [{"retriever": {"requester": requester}}]}
+    assert managed_paths(manifest, profile, "7.53.100", {"api.example.invalid"})
+
+    requester["url"] = "{{ config.get('endpoint', 'https://api.example.invalid') }}"
+    with pytest.raises(InspectionError, match="provider_origin_unpinned"):
+        managed_paths(manifest, profile, "7.53.100", {"api.example.invalid"})
+
+    requester["url"] = "{{ config['endpoint'] }}/v1/{{ stream_slice.path }}"
+    pinned = profile.copy(update={"constant_fields": {"/endpoint": "https://api.example.invalid"}})
+    assert managed_paths(manifest, pinned, "7.53.100", {"api.example.invalid"})
+    with pytest.raises(InspectionError, match="provider_origin_unpinned"):
+        managed_paths(manifest, profile, "7.53.100", {"api.example.invalid"})
+
+    requester["url"] = "https://api.example.invalid{{ config['suffix'] }}"
+    with pytest.raises(InspectionError, match="provider_origin_unpinned"):
+        managed_paths(manifest, profile, "7.53.100", {"api.example.invalid"})
