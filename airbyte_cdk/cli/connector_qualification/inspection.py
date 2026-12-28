@@ -1,0 +1,273 @@
+#
+# Copyright (c) 2026 Airbyte, Inc., all rights reserved.
+#
+
+from __future__ import annotations
+
+import re
+from collections.abc import Mapping
+from typing import Any
+
+from jinja2 import Environment, nodes
+from packaging.version import InvalidVersion, Version
+from pydantic.v1 import BaseModel
+
+from airbyte_cdk.cli.connector_qualification.artifacts import InspectionError
+from airbyte_cdk.cli.connector_qualification.profiles import (
+    CredentialProfile,
+    Scalar,
+    pointer,
+    pointer_parts,
+)
+from airbyte_cdk.cli.connector_qualification.schema import AuthOption
+from airbyte_cdk.sources.declarative.auth.managed_auth_policy import (
+    ManagedAuthPolicy,
+    unchanged_managed_config,
+)
+from airbyte_cdk.sources.declarative.interpolation.interpolated_string import InterpolatedString
+from airbyte_cdk.sources.declarative.models.declarative_component_schema import Spec as SpecModel
+from airbyte_cdk.sources.declarative.parsers.model_to_component_factory import (
+    ModelToComponentFactory,
+)
+from airbyte_cdk.sources.streams.http.requests_native_auth.abstract_oauth import (
+    MANAGED_CREDENTIAL_PLACEHOLDER,
+)
+from airbyte_cdk.sources.streams.managed_request import managed_origin
+
+
+def classify(
+    option: AuthOption,
+    selected_types: set[str],
+    advanced_auth: Mapping[str, Any],
+) -> str:
+    if option.ambiguous:
+        return "ambiguous"
+    if "CustomAuthenticator" in selected_types:
+        return "custom_authentication"
+    if any(
+        any(
+            "service account" in str(option.fields[field].get(key, "")).lower().replace("-", " ")
+            for key in ("title", "description")
+        )
+        for field in option.secrets
+    ):
+        types = {
+            option.fields[field].get("type")
+            for field in option.secrets
+            if isinstance(option.fields[field].get("type"), str)
+        }
+        if types == {"object"}:
+            return "service_account_json_object"
+        if types == {"string"}:
+            return "service_account_json_string"
+    if selected_types & {"SessionTokenAuthenticator", "LegacySessionTokenAuthenticator"}:
+        return "session"
+    if "OAuthAuthenticator" in selected_types:
+        return "oauth"
+    flow_type = advanced_auth.get("auth_flow_type")
+    if isinstance(flow_type, str) and flow_type.startswith("oauth"):
+        path = advanced_auth.get("predicate_key")
+        if not path or (
+            isinstance(path, list)
+            and all(isinstance(segment, str) for segment in path)
+            and option.selectors.get(pointer(path)) == advanced_auth.get("predicate_value")
+        ):
+            return "oauth"
+    if (
+        selected_types
+        & {
+            "BasicHttpAuthenticator",
+            "ApiKeyAuthenticator",
+            "BearerAuthenticator",
+            "JwtAuthenticator",
+            "RateLimitedMultipleTokenAuthenticator",
+        }
+        or option.secrets
+    ):
+        return "static_material"
+    if selected_types == {"NoAuth"}:
+        return "no_auth"
+    return "native_unmanaged"
+
+
+def _assign(config: dict[str, Any], location: str, value: Any) -> None:
+    *parents, field = pointer_parts(location)
+    node = config
+    for key in parents:
+        child = node.setdefault(key, {})
+        if not isinstance(child, dict):
+            raise InspectionError("conflicting_profile_fields")
+        node = child
+    node[field] = value
+
+
+def selector_config(values: Mapping[str, Scalar]) -> dict[str, Any]:
+    config: dict[str, Any] = {}
+    for location, value in sorted(values.items()):
+        _assign(config, location, value)
+    return config
+
+
+_MATERIAL_TYPES = {
+    "STRING": "string",
+    "JSON_STRING": "string",
+    "OBJECT": "object",
+    "ARRAY": "array",
+    "INTEGER": "integer",
+    "NUMBER": "number",
+    "BOOLEAN": "boolean",
+}
+
+
+def profile_matches(profile: CredentialProfile, option: AuthOption) -> bool:
+    selected = dict(profile.constant_fields)
+    if profile.mode == "MATERIAL":
+        for location, value in option.selectors.items():
+            if location in selected:
+                continue
+            # Preserve native TLS choice for branches that need no additional
+            # secret material. Enforce explicit profile constraints on tunnels.
+            if location in profile.allowed_values:
+                as_text = ("true" if value else "false") if isinstance(value, bool) else str(value)
+                if as_text in profile.allowed_values[location]:
+                    selected[location] = value
+            elif any(
+                part.lower().replace("-", "_") in {"ssl_mode", "tls_mode"}
+                for part in pointer_parts(location)[:-1]
+            ):
+                selected[location] = value
+    if not profile.secret_fields or not option.accepts(selected):
+        return False
+    for location in profile.constant_fields.keys() | profile.detail_fields.keys():
+        if location not in option.fields:
+            return False
+    for location in option.secrets:
+        if not any(
+            location == bound or location.startswith(bound + "/") for bound in profile.secret_fields
+        ):
+            return False
+    for location in profile.secret_fields:
+        field = option.fields.get(location)
+        if field is None:
+            return False
+        expected = _MATERIAL_TYPES[profile.material_field_types.get(location, "STRING")]
+        kind = field.get("type")
+        object_shape = "properties" in field or "oneOf" in field or "anyOf" in field
+        if kind != expected and not (kind is None and expected == "object" and object_shape):
+            return False
+    return set(profile.material_field_types).issubset(profile.secret_fields)
+
+
+def _config_field(node: nodes.Node) -> tuple[str, ...] | None:
+    if isinstance(node, nodes.Name) and node.name == "config":
+        return ()
+    if isinstance(node, nodes.Getattr):
+        parent, key = node.node, node.attr
+    elif (
+        isinstance(node, nodes.Getitem)
+        and isinstance(node.arg, nodes.Const)
+        and isinstance(node.arg.value, str)
+    ):
+        parent, key = node.node, node.arg.value
+    else:
+        return None
+    prefix = _config_field(parent)
+    return (*prefix, key) if prefix is not None else None
+
+
+def _referenced_fields(value: Any, parser: Environment) -> set[str]:
+    if isinstance(value, dict):
+        return {field for item in value.values() for field in _referenced_fields(item, parser)}
+    if isinstance(value, list):
+        return {field for item in value for field in _referenced_fields(item, parser)}
+    if not isinstance(value, str) or "{{" not in value:
+        return set()
+    parsed = parser.parse(value)
+    fields = set()
+    for node in parsed.find_all((nodes.Getattr, nodes.Getitem)):
+        path = _config_field(node)
+        if path:
+            fields.add(pointer(path))
+    return fields
+
+
+def _requester(manifest: dict[str, Any], auth_location: str) -> Mapping[str, Any]:
+    parts = pointer_parts(auth_location)
+    requester_path = parts[:-3] if parts[-2] == "authenticators" else parts[:-1]
+    current: Any = manifest
+    for part in requester_path:
+        current = current[int(part)] if isinstance(current, list) else current[part]
+    if not isinstance(current, dict):
+        raise InspectionError("managed_requester_unresolved")
+    return current
+
+
+def _inspect_origins(
+    manifest: dict[str, Any],
+    authenticators: Mapping[str, BaseModel],
+    config: dict[str, Any],
+    allowed_hosts: set[str],
+) -> None:
+    if not allowed_hosts:
+        raise InspectionError("provider_hosts_unpinned")
+    for location in authenticators:
+        requester = _requester(manifest, location)
+        template = requester.get("url_base") or requester.get("url")
+        if not isinstance(template, str):
+            raise InspectionError("provider_origin_unresolved")
+        prefix = re.match(r"^https://[^/?#]+", template)
+        origin = managed_origin(prefix[0]) if prefix else None
+        if origin is None:
+            # A config-only origin can be pinned by an explicit profile constant.
+            rendered = InterpolatedString.create(
+                template, parameters=requester.get("$parameters") or {}
+            ).eval(config)
+            origin = managed_origin(rendered) if isinstance(rendered, str) else None
+        if (
+            origin is None
+            or origin[0] != "https"
+            or origin[2] != 443
+            or origin[1] not in allowed_hosts
+        ):
+            raise InspectionError("provider_origin_outside_release_allowlist")
+
+
+def managed_paths(
+    manifest: dict[str, Any],
+    profile: CredentialProfile,
+    runtime_version: str,
+    allowed_hosts: set[str],
+) -> dict[str, str]:
+    try:
+        required_cdk = Version(str(manifest["version"]))
+        runtime_cdk = Version(runtime_version)
+    except (InvalidVersion, KeyError) as exc:
+        raise InspectionError("manifest_version_unknown") from exc
+    if required_cdk > runtime_cdk or required_cdk.major == 0:
+        raise InspectionError("unsupported_cdk_version")
+    config: dict[str, Any] = {}
+    for location, value in sorted(profile.constant_fields.items()):
+        _assign(config, location, value)
+    for location in profile.secret_fields:
+        _assign(config, location, MANAGED_CREDENTIAL_PLACEHOLDER)
+    authenticators = ManagedAuthPolicy.inspect_candidate(manifest, config)
+    if not authenticators:
+        raise InspectionError("managed_authenticator_unavailable")
+    parser = Environment()
+    covered = set()
+    for authenticator in authenticators.values():
+        references = _referenced_fields(authenticator.dict(by_alias=True), parser)
+        binding = profile.secret_fields.keys() & references
+        if not binding:
+            raise InspectionError("authenticator_mapping_unproven")
+        covered.update(binding)
+    if covered != profile.secret_fields.keys():
+        raise InspectionError("authenticator_mapping_unproven")
+
+    spec_definition = manifest.get("spec")
+    if spec_definition:
+        factory = ModelToComponentFactory(custom_components_trusted=False)
+        spec = factory.create_component(SpecModel, spec_definition, {})
+        unchanged_managed_config(spec, config)
+    _inspect_origins(manifest, authenticators, config, allowed_hosts)
+    return {location: type(model).__name__ for location, model in authenticators.items()}

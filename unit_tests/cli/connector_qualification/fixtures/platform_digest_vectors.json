@@ -1,0 +1,145 @@
+{
+  "candidate": {
+    "connector": {
+      "approvalId": "gmail.oauth-338f5d2d8111",
+      "authenticators": {
+        "/streams/0/retriever/requester/authenticator/authenticators/Client": "OAuthAuthenticator",
+        "/streams/1/retriever/requester/authenticator/authenticators/Client": "OAuthAuthenticator",
+        "/streams/2/retriever/requester/authenticator/authenticators/Client": "OAuthAuthenticator",
+        "/streams/3/retriever/partition_router/parent_stream_configs/0/stream/retriever/requester/authenticator/authenticators/Client": "OAuthAuthenticator",
+        "/streams/3/retriever/requester/authenticator/authenticators/Client": "OAuthAuthenticator",
+        "/streams/4/retriever/requester/authenticator/authenticators/Client": "OAuthAuthenticator",
+        "/streams/5/retriever/partition_router/parent_stream_configs/0/stream/retriever/requester/authenticator/authenticators/Client": "OAuthAuthenticator",
+        "/streams/5/retriever/requester/authenticator/authenticators/Client": "OAuthAuthenticator",
+        "/streams/6/retriever/requester/authenticator/authenticators/Client": "OAuthAuthenticator",
+        "/streams/7/retriever/partition_router/parent_stream_configs/0/stream/retriever/requester/authenticator/authenticators/Client": "OAuthAuthenticator",
+        "/streams/7/retriever/requester/authenticator/authenticators/Client": "OAuthAuthenticator"
+      },
+      "definitionId": "f7833dac-fc18-4feb-a2a9-94b22001edc6",
+      "manifestSha256": "8df73145a5c1b0c6f1995fdabdc3a595cb90a849ecf82a5dd80ed46e0a716ef0",
+      "profileId": "gmail.oauth",
+      "profileSha256": "d7454bd2f072724bbb5b8165c5bead65718bdc2011760beb18bffd42e73745f2",
+      "runtimeReleaseId": "cdk-7.53.100-aaaaaaaaaaaa",
+      "sourceDigest": "sha256:ecc7a8ee898d4970e9828406d974b056eb7c34362cf5bda512942ecbf3377c55",
+      "sourceImage": "airbyte/source-gmail:1.0.2",
+      "specSha256": "82c62ea19fcb913b26a9e42ada59e95707a0b6f6fbaaaa90b9c8c00274bfd440"
+    },
+    "evidence": "inspected",
+    "profile": {
+      "constantFields": {
+        "/credentials/auth_type": "Client"
+      },
+      "id": "gmail.oauth",
+      "kind": "oauth",
+      "mode": "RENEWABLE_TOKEN",
+      "provider": "google",
+      "requiredScopes": [
+        "https://www.googleapis.com/auth/gmail.readonly"
+      ],
+      "resetFields": [
+        "/credentials"
+      ],
+      "secretFields": {
+        "/credentials/client_id": "value",
+        "/credentials/client_refresh_token": "value",
+        "/credentials/client_secret": "value"
+      },
+      "sourceDefinitionId": "f7833dac-fc18-4feb-a2a9-94b22001edc6"
+    },
+    "runtime": {
+      "digest": "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "major": 7,
+      "releaseId": "cdk-7.53.100-aaaaaaaaaaaa",
+      "repository": "ghcr.io/cherragon/source-declarative-manifest",
+      "version": "7.53.100"
+    },
+    "schemaVersion": 1,
+    "selectors": {
+      "/credentials/auth_type": "Client"
+    },
+    "status": "candidate"
+  },
+  "profiles": [
+    {
+      "profile": {
+        "allowedValues": {
+          "/entra_service_principal_auth": [
+            "false"
+          ],
+          "/jdbc_url_params": [
+            ""
+          ],
+          "/tunnel_method/tunnel_method": [
+            "NO_TUNNEL"
+          ]
+        },
+        "detailFields": {
+          "/host": "host",
+          "/port": "port"
+        },
+        "expectedMaterialFields": {
+          "/username": "username"
+        },
+        "id": "postgres.login",
+        "kind": "username_password",
+        "mode": "MATERIAL",
+        "provider": "postgres",
+        "secretFields": {
+          "/password": "password",
+          "/username": "username"
+        },
+        "sourceDefinitionId": "decd338e-5647-4c0b-adf4-da0e75f5a750"
+      },
+      "sha256": "3f3f74aa487da782a0b8c898b1d66c638d77c90afdaae2c2bdbccaeb4f6ef9ac"
+    },
+    {
+      "profile": {
+        "detailFields": {
+          "/project_id": "project_id"
+        },
+        "id": "bigquery.service-account",
+        "kind": "api_key",
+        "materialFieldTypes": {
+          "/credentials_json": "JSON_STRING"
+        },
+        "mode": "MATERIAL",
+        "provider": "bigquery",
+        "secretFields": {
+          "/credentials_json": "value"
+        },
+        "sourceDefinitionId": "bfd1ddf8-ae8a-4620-b1d7-55597d2ba08c"
+      },
+      "sha256": "550bf10afface21c22794bee8e9992cf97290fc77cec08f82d395aa809f3385d"
+    },
+    {
+      "profile": {
+        "detailFields": {
+          "/endpoint": "endpoint"
+        },
+        "id": "elasticsearch.authentication",
+        "kind": "api_key",
+        "materialFieldTypes": {
+          "/authenticationMethod": "OBJECT"
+        },
+        "materialValidationValues": {
+          "/authenticationMethod": {
+            "method": "basic",
+            "password": "example",
+            "username": "example"
+          }
+        },
+        "mode": "MATERIAL",
+        "provider": "elasticsearch",
+        "resetFields": [
+          "/authenticationMethod"
+        ],
+        "secretFields": {
+          "/authenticationMethod": "value"
+        },
+        "sourceDefinitionId": "7cf88806-25f5-4e1a-b422-b2fa9e1b0090"
+      },
+      "sha256": "9218e142a1fcf11013075494c46b90b550adf4d199450eb9a3b5e3d8b9ddb778"
+    }
+  ],
+  "typedConnectorSha256": "727517ca975cc8204b4bc06877378f80a0bad8ec22f65ec29d8ed8aff3d44918"
+}

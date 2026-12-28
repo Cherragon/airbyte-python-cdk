@@ -65,8 +65,8 @@ class ManagedCredentialsError(AirbyteTracedException):
 
 
 @dataclass(frozen=True)
-class DelegatedAdmission:
-    """The admitted connection operation; the runtime can only consume its receipt."""
+class CredentialAttemptReceipt:
+    """Account attempt identity supplied in the platform credential file."""
 
     operation_id: str
     connection_id: str
@@ -75,13 +75,13 @@ class DelegatedAdmission:
     workspace_id: str
 
     @classmethod
-    def from_document(cls, document: Any) -> "DelegatedAdmission":
+    def from_document(cls, document: Any) -> "CredentialAttemptReceipt":
         fields = {"operation_id", "connection_id", "attempt_id", "tenant_id", "workspace_id"}
         if not isinstance(document, dict) or set(document) != fields:
-            raise _invalid_file("its delegated admission receipt is missing or invalid")
+            raise _invalid_file("its Account attempt receipt is missing or invalid")
         values = {name: _required_uuid(document, name) for name in fields}
         if any(UUID(value).int == 0 or document[name] != value for name, value in values.items()):
-            raise _invalid_file("its delegated admission UUIDs are not canonical and nonzero")
+            raise _invalid_file("its Account attempt UUIDs are not canonical and nonzero")
         return cls(**values)
 
 
@@ -100,13 +100,14 @@ class ManagedOperation:
     manifest_sha256: str
     credential_ref: str
     authenticators: Tuple[Tuple[str, str], ...]
-    admission: DelegatedAdmission
+    attempt_receipt: CredentialAttemptReceipt
 
     @classmethod
     def from_document(cls, scope: Any) -> "ManagedOperation":
         if not isinstance(scope, dict) or scope.get("mode") != "delegated_token":
             raise _invalid_file("its operation scope is missing or invalid")
-        admission = DelegatedAdmission.from_document(scope.get("admission"))
+        # Version 2 names the receipt "admission" regardless of which service opened the attempt.
+        receipt = CredentialAttemptReceipt.from_document(scope.get("admission"))
         operation = scope.get("operation")
         if operation not in ("CHECK", "DISCOVER", "READ"):
             raise _invalid_file("its operation is not supported")
@@ -131,8 +132,11 @@ class ManagedOperation:
             or not approvals
             or any(
                 not isinstance(path, str)
-                or not path.startswith("/streams/")
-                or not path.endswith("/authenticator")
+                or not re.fullmatch(
+                    r"/streams/(?:[^/~]|~[01])+(?:/(?:[^/~]|~[01])+)*"
+                    r"/authenticator(?:/authenticators/(?:[^/~]|~[01])+)?",
+                    path,
+                )
                 or not isinstance(kind, str)
                 or kind not in supported
                 for path, kind in approvals.items()
@@ -151,7 +155,7 @@ class ManagedOperation:
             manifest_sha256=digest,
             credential_ref=_required_uuid(scope, "credential_ref"),
             authenticators=tuple(sorted(approvals.items())),
-            admission=admission,
+            attempt_receipt=receipt,
         )
 
 
@@ -226,13 +230,15 @@ class ManagedCredentials:
         tenant_id = _required_uuid(oauth, "tenant_id")
         workspace_id = _required_uuid(oauth, "workspace_id")
         client_id = _required_uuid(oauth, "client_id")
-        admitted = scope.admission
-        if (admitted.tenant_id, admitted.workspace_id, admitted.attempt_id) != (
+        receipt = scope.attempt_receipt
+        if (receipt.tenant_id, receipt.workspace_id, receipt.attempt_id) != (
             tenant_id,
             workspace_id,
             client_id,
         ):
-            raise _invalid_file("its access-token identity differs from the delegated receipt")
+            raise _invalid_file(
+                "its access-token identity differs from the Account attempt receipt"
+            )
 
         return cls(
             token_url=_valid_token_url(_required_string(oauth, "token_url"), allow_http),
@@ -584,7 +590,7 @@ class ManagedOauth2Authenticator(
         reason = f"HTTP {status}, {code}"
         if status in _REFUSAL_STATUS_CODES and code in _REFUSAL_ERROR_CODES:
             if self._remaining_access_seconds() <= _ACCESS_ENDING_SECONDS:
-                # If the account was in fact disconnected, the next job's admission says so.
+                # If the account was in fact disconnected, the next job's Account attempt will reflect it.
                 raise self._access_ended()
             raise AirbyteTracedException(
                 message="Access to the connected account was refused. Reconnect the account, or run the job again if its access has ended.",

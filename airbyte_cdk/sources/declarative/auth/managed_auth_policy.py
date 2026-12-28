@@ -9,7 +9,9 @@ Pydantic models (including copies used by parent streams), so compile paths to e
 fingerprints and reject ambiguous partial approval of identical components.
 """
 
+import json
 import re
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, Dict, Mapping, NoReturn, Optional, Set, Type
 
@@ -22,6 +24,7 @@ from airbyte_cdk.sources.declarative.auth.managed_oauth import (
     ManagedCredentialsError,
     ManagedOauth2Authenticator,
 )
+from airbyte_cdk.sources.declarative.auth.selective_authenticator import SelectiveAuthenticator
 from airbyte_cdk.sources.declarative.auth.token import ApiKeyAuthenticator, BearerAuthenticator
 from airbyte_cdk.sources.declarative.auth.token_provider import TokenProvider
 from airbyte_cdk.sources.declarative.interpolation.interpolated_string import InterpolatedString
@@ -35,9 +38,13 @@ from airbyte_cdk.sources.declarative.models.declarative_component_schema import 
     OAuthAuthenticator as OAuthModel,
 )
 from airbyte_cdk.sources.declarative.models.declarative_component_schema import (
+    SelectiveAuthenticator as SelectiveModel,
+)
+from airbyte_cdk.sources.declarative.models.declarative_component_schema import (
     SessionTokenAuthenticator as SessionModel,
 )
 from airbyte_cdk.sources.declarative.requesters.request_option import RequestOptionType
+from airbyte_cdk.sources.declarative.spec.spec import Spec
 from airbyte_cdk.sources.streams.managed_request import ManagedRequestAuthenticator
 
 _MODELS: Dict[str, Type[BaseModel]] = {
@@ -64,77 +71,182 @@ def _escape(part: Any) -> str:
     return str(part).replace("~", "~0").replace("/", "~1")
 
 
+def unchanged_managed_config(spec: Optional[Spec], config: Mapping[str, Any]) -> Dict[str, Any]:
+    supplied = deepcopy(dict(config))
+    if spec is not None and spec.config_migrations:
+        original = json.dumps(supplied, sort_keys=True, allow_nan=False)
+        spec.migrate_config(supplied)
+        if json.dumps(supplied, sort_keys=True, allow_nan=False) != original:
+            reject("The supplied managed configuration would be changed by a config migration.")
+    return supplied
+
+
+@dataclass(frozen=True)
+class _ResolvedSurface:
+    authenticators: Mapping[str, BaseModel]
+    identities: Set[str]
+    selectors: Mapping[str, str]
+    observed_types: Set[str]
+
+
 class ManagedAuthPolicy:
-    def __init__(self, credentials: ManagedCredentials, manifest: Mapping[str, Any]) -> None:
+    def __init__(
+        self,
+        credentials: ManagedCredentials,
+        manifest: Mapping[str, Any],
+        config: Optional[Mapping[str, Any]] = None,
+        *,
+        check_config_migrations: bool = False,
+    ) -> None:
         if credentials.scope is None:
             reject("Missing managed operation scope.")
-        approved = dict(credentials.scope.authenticators)
-        occurrences: Dict[str, Set[str]] = {}
-        selected: Dict[str, str] = {}
+        surface = self._resolve_surface(
+            manifest, config or {}, dict(credentials.scope.authenticators), check_config_migrations
+        )
+        self._identities = frozenset(surface.identities)
+        self._selectors = surface.selectors
+        self.credentials = credentials
 
-        def walk(node: Any, path: str, parent_type: Optional[str] = None) -> None:
+    @classmethod
+    def inspect_candidate(
+        cls, manifest: Mapping[str, Any], config: Mapping[str, Any]
+    ) -> Mapping[str, BaseModel]:
+        """Find candidate token injection sites using the runtime's approval rules."""
+        return cls._resolve_surface(manifest, config, None, True).authenticators
+
+    @classmethod
+    def inspect_authenticator_types(
+        cls, manifest: Mapping[str, Any], config: Mapping[str, Any]
+    ) -> Set[str]:
+        """List selected requester authentication types, including native types."""
+        return cls._resolve_surface(manifest, config, {}, True, observe_only=True).observed_types
+
+    @classmethod
+    def _resolve_surface(
+        cls,
+        manifest: Mapping[str, Any],
+        config: Mapping[str, Any],
+        approved: Optional[Mapping[str, str]],
+        check_config_migrations: bool,
+        *,
+        observe_only: bool = False,
+    ) -> _ResolvedSurface:
+        occurrences: Dict[str, Set[str]] = {}
+        selected: Dict[str, BaseModel] = {}
+        selected_paths: Dict[str, Set[str]] = {}
+        selectors: Dict[str, str] = {}
+        observed: Set[str] = set()
+
+        def walk(node: Any, path: str, is_requester_authenticator: bool = False) -> None:
             if isinstance(node, dict):
                 kind = node.get("type")
-                if isinstance(kind, str) and (
-                    kind.startswith("Custom") or kind == "DynamicDeclarativeStream"
+                if (
+                    not observe_only
+                    and isinstance(kind, str)
+                    and (kind.startswith("Custom") or kind == "DynamicDeclarativeStream")
                 ):
                     reject(
                         "Custom components and dynamically generated streams are not approved for managed credentials."
                     )
-                if path in approved:
-                    if (
-                        parent_type != "HttpRequester"
-                        or not isinstance(kind, str)
-                        or kind != approved[path]
-                        or kind not in _MODELS
-                    ):
-                        reject(
-                            "An approved authenticator path does not resolve to a supported requester authenticator."
-                        )
+                is_candidate = approved is None and is_requester_authenticator and kind != "NoAuth"
+                if (
+                    is_candidate
+                    and (not isinstance(kind, str) or kind not in _MODELS)
+                    and kind != "SelectiveAuthenticator"
+                ):
+                    reject("An active requester uses an unsupported token authenticator.")
+                if (
+                    is_requester_authenticator
+                    and isinstance(kind, str)
+                    and kind != "SelectiveAuthenticator"
+                ):
+                    observed.add(kind)
+                elif kind == "HttpRequester" and not node.get("authenticator"):
+                    observed.add("NoAuth")
+                if isinstance(kind, str) and kind in _MODELS and not observe_only:
                     model = _MODELS[kind].parse_obj(node)
-                    self._validate_model(model)
-                    selected[path] = fingerprint(model)
-                if isinstance(kind, str) and kind in _MODELS:
-                    key = fingerprint(_MODELS[kind].parse_obj(node))
-                    occurrences.setdefault(key, set()).add(path)
+                    identity = fingerprint(model)
+                    occurrences.setdefault(identity, set()).add(path)
+                    if is_candidate or (approved is not None and path in approved):
+                        if (
+                            not is_requester_authenticator
+                            or not path.startswith("/streams/")
+                            or (approved is not None and kind != approved[path])
+                        ):
+                            reject(
+                                "An approved authenticator path does not resolve to a supported requester authenticator."
+                            )
+                        cls._validate_model(model)
+                        selected[path] = model
+                        selected_paths.setdefault(identity, set()).add(path)
+                        # Managed authenticators replace the entire login, including a
+                        # session authenticator's native login requester.
+                        return
+                if kind == "SelectiveAuthenticator":
+                    selector = SelectiveModel.parse_obj(node)
+                    key = cls._selected_key(selector, config)
+                    selectors[fingerprint(selector)] = key
+                    walk(
+                        node["authenticators"][key],
+                        f"{path}/authenticators/{_escape(key)}",
+                        is_requester_authenticator,
+                    )
+                    return
                 for key, child in node.items():
-                    # Parameters are data, not executable components. Definitions were expanded
-                    # by the reference resolver and are not executed directly.
+                    # Parameters are data. Definitions were expanded by the resolver
+                    # and are not executed directly.
                     if key not in ("$parameters", "definitions"):
                         walk(
                             child,
                             path + "/" + _escape(key),
-                            kind if isinstance(kind, str) else None,
+                            kind == "HttpRequester" and key == "authenticator",
                         )
             elif isinstance(node, list):
                 for i, child in enumerate(node):
-                    walk(child, path + "/" + str(i), parent_type)
+                    walk(child, path + "/" + str(i))
 
-        if manifest.get("dynamic_streams"):
+        if not observe_only and manifest.get("dynamic_streams"):
             reject("Dynamic streams require a separately qualified managed runtime.")
         rules = (manifest.get("spec") or {}).get("config_normalization_rules") or {}
-        if (
+        if not observe_only and (
             rules.get("transformations")
-            or rules.get("config_migrations")
+            or (rules.get("config_migrations") and not check_config_migrations)
             or (manifest.get("check") or {}).get("config_overrides")
         ):
             reject(
                 "Config migrations, transformations and check overrides are not qualified for managed credentials."
             )
-        # Include any executable component outside streams in the ambiguity scan, not
-        # just the approved stream paths (such as a check requester or API budget).
+        # Include executable components outside the approved paths in the collision
+        # scan, such as a separate login requester or an API budget component.
         walk(dict(manifest), "")
-        if selected.keys() != approved.keys():
+        if approved is not None and selected.keys() != approved.keys():
             reject(
-                "One or more approved authenticator paths are missing from the resolved manifest."
+                "One or more approved authenticator paths are missing or inactive in the resolved manifest."
             )
-        for key in set(selected.values()):
-            if occurrences[key] != {path for path, identity in selected.items() if identity == key}:
+        for identity, paths in selected_paths.items():
+            if occurrences[identity] != paths:
                 reject(
                     "An authenticator identity is shared by an unapproved component; approve all intended locations or use a distinct release."
                 )
-        self._identities = frozenset(selected.values())
-        self.credentials = credentials
+        return _ResolvedSurface(selected, set(selected_paths), selectors, observed)
+
+    @staticmethod
+    def _selected_key(model: SelectiveModel, config: Mapping[str, Any]) -> str:
+        try:
+            selected = SelectiveAuthenticator.select_key(config, model.authenticator_selection_path)
+        except ValueError:
+            reject("A managed authenticator selection is missing or ambiguous.")
+        if selected not in model.authenticators:
+            reject("The selected managed authentication option is not available in this release.")
+        return selected
+
+    def selected_authenticator(self, model: SelectiveModel, config: Mapping[str, Any]) -> BaseModel:
+        key = self._selected_key(model, config)
+        if self._selectors.get(fingerprint(model)) != key:
+            reject(
+                "The authenticator selection differs from the managed operation's effective manifest."
+            )
+        return model.authenticators[key]
 
     @staticmethod
     def _validate_model(model: BaseModel) -> None:

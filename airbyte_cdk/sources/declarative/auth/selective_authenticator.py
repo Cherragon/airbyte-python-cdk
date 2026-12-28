@@ -27,19 +27,22 @@ class SelectiveAuthenticator(DeclarativeAuthenticator):
         *arg: Any,
         **kwargs: Any,
     ) -> DeclarativeAuthenticator:
+        selected_key = cls.select_key(config, authenticator_selection_path)
         try:
-            selected_key = str(
+            return authenticators[selected_key]
+        except KeyError as err:
+            raise ValueError(f"The authenticator `{selected_key}` is not found.") from err
+
+    @staticmethod
+    def select_key(config: Mapping[str, Any], path: List[str]) -> str:
+        try:
+            return str(
                 dpath.get(
                     config,  # type: ignore[arg-type]  # Dpath wants mutable mapping but doesn't need it.
-                    authenticator_selection_path,
+                    path,
                 )
             )
         except KeyError as err:
             raise ValueError(
                 "The path from `authenticator_selection_path` is not found in the config."
             ) from err
-
-        try:
-            return authenticators[selected_key]
-        except KeyError as err:
-            raise ValueError(f"The authenticator `{selected_key}` is not found.") from err

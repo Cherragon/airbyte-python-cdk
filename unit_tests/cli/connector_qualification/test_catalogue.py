@@ -1,0 +1,277 @@
+#
+# Copyright (c) 2026 Airbyte, Inc., all rights reserved.
+#
+
+import gzip
+import io
+import json
+import tarfile
+import time
+from pathlib import Path
+from uuid import UUID
+
+import pytest
+
+from airbyte_cdk.cli.connector_qualification import artifacts, catalogue
+from airbyte_cdk.cli.connector_qualification.artifacts import (
+    MANIFEST_PATH,
+    ContentCache,
+    DockerImage,
+    InspectionError,
+    _layer_member,
+    sha256,
+)
+from airbyte_cdk.cli.connector_qualification.catalogue import inspect_catalogue
+from airbyte_cdk.cli.connector_qualification.profiles import CredentialProfile, RuntimeRelease
+
+FIXTURES = Path(__file__).parent / "fixtures"
+GMAIL_MANIFEST = (
+    Path(__file__).parents[2] / "sources/declarative/auth/fixtures/source-gmail-1.0.2-manifest.yaml"
+)
+GMAIL_SPEC = json.loads((FIXTURES / "source-gmail-1.0.2-spec.json").read_text())
+GMAIL_METADATA = b"""data:
+  connectorType: source
+  definitionId: f7833dac-fc18-4feb-a2a9-94b22001edc6
+  dockerRepository: airbyte/source-gmail
+  dockerImageTag: 1.0.2
+  releaseDate: 2024-10-09
+  connectorBuildOptions:
+    baseImage: docker.io/airbyte/source-declarative-manifest:7.45.0
+"""
+VECTOR = json.loads((FIXTURES / "platform_digest_vectors.json").read_text())["candidate"]
+
+
+@pytest.fixture
+def registry(httpserver, monkeypatch):
+    metadata = httpserver.url_for("/public")
+    docker = httpserver.url_for("/v2")
+    token = httpserver.url_for("/token")
+    monkeypatch.setattr(artifacts, "METADATA_URL", metadata)
+    monkeypatch.setattr(catalogue, "METADATA_URL", metadata)
+    monkeypatch.setattr(artifacts, "DOCKER_URL", docker)
+    monkeypatch.setattr(artifacts, "DOCKER_TOKEN_URL", token)
+    httpserver.expect_request("/token").respond_with_json({"token": "anonymous-pull-scope"})
+    return httpserver
+
+
+def _oci_layer(members):
+    archive = io.BytesIO()
+    with tarfile.open(mode="w", fileobj=archive) as layer:
+        for name, data in members.items():
+            entry = tarfile.TarInfo(name)
+            if data is None:
+                entry.type = tarfile.SYMTYPE
+                entry.linkname = "/somewhere-else"
+                layer.addfile(entry)
+            else:
+                entry.size = len(data)
+                layer.addfile(entry, io.BytesIO(data))
+    return gzip.compress(archive.getvalue(), mtime=0)
+
+
+def _image_blob(httpserver, repository, tag, layer):
+    digest = f"sha256:{sha256(layer)}"
+    document = {
+        "schemaVersion": 2,
+        "layers": [{"digest": digest, "size": len(layer)}],
+    }
+    raw = json.dumps(document).encode()
+    httpserver.expect_request(f"/v2/{repository}/manifests/{tag}").respond_with_data(raw)
+    httpserver.expect_request(f"/v2/{repository}/blobs/{digest}").respond_with_data(layer)
+    return f"sha256:{sha256(raw)}"
+
+
+def test_gmail_candidates_match_exact_artifacts_and_report_service_auth(registry, tmp_path):
+    repository = "airbyte/source-gmail"
+    tag = "1.0.2"
+    manifest = GMAIL_MANIFEST.read_bytes()
+    registry.expect_request(f"/public/{repository}/{tag}/metadata.yaml").respond_with_data(
+        GMAIL_METADATA
+    )
+    registry.expect_request(f"/public/{repository}/{tag}/manifest.yaml").respond_with_data(manifest)
+    digest = _image_blob(registry, repository, tag, _oci_layer({MANIFEST_PATH: manifest}))
+    entry = {
+        "dockerRepository": repository,
+        "dockerImageTag": tag,
+        "sourceDefinitionId": VECTOR["connector"]["definitionId"],
+        "language": "manifest-only",
+        "allowedHosts": {"hosts": ["gmail.googleapis.com"]},
+        "spec": GMAIL_SPEC,
+    }
+    request = {
+        "catalogue": {"sources": [entry]},
+        "profiles": [CredentialProfile.parse_obj(VECTOR["profile"])],
+        "runtime": RuntimeRelease.parse_obj(VECTOR["runtime"]),
+        "cache": tmp_path,
+    }
+    first = inspect_catalogue(**request)
+    second = inspect_catalogue(**request, previous=first)
+    assert second.pop("changes") == {"missing": [], "requalify": []}
+    assert first == second
+    (release,) = first["releases"]
+    assert release["manifestEvidence"] == "oci_digest"
+    assert release["metadataSha256"] == sha256(GMAIL_METADATA)
+    assert release["baseCdkVersion"] == "7.45.0"
+    assert release["manifestCdkVersion"] == "5.11.1"
+    assert release["issues"] == []
+    assert {
+        option["selectors"]["/credentials/auth_type"]: (option["classification"], option["status"])
+        for option in release["options"]
+    } == {
+        "Client": ("oauth", "candidate"),
+        "Service": ("service_account_json_string", "unsupported"),
+    }
+    (result,) = first["candidates"]
+    assert result["evidence"] == "inspected"
+    assert result["status"] == "candidate"
+    assert result["selectors"] == {"/credentials/auth_type": "Client"}
+    assert result["connector"]["sourceDigest"] == digest
+    for key in ("manifestSha256", "specSha256", "authenticators", "profileSha256"):
+        assert result["connector"][key] == VECTOR["connector"][key]
+    assert sum("/blobs/" in net_request.path for net_request, _ in registry.log) == 1
+
+    pinned_mismatch = inspect_catalogue(**request, pins=[f"{repository}:{tag}@sha256:" + "f" * 64])
+    assert pinned_mismatch["candidates"] == []
+    assert "pinned_release_digest_mismatch" in pinned_mismatch["releases"][0]["issues"]
+
+
+def test_native_typed_material_candidates_and_unknown_connector_remain_visible(registry):
+    profiles = []
+    sources = []
+    profile_shapes = [
+        ("password", {"type": "string"}, "STRING", "static_material"),
+        (
+            "key_json",
+            {"type": "string", "title": "Service Account Key"},
+            "JSON_STRING",
+            "service_account_json_string",
+        ),
+        (
+            "key_object",
+            {"type": "object", "title": "Service Account Key"},
+            "OBJECT",
+            "service_account_json_object",
+        ),
+    ]
+    for index, (field, schema, material_type, _) in enumerate(profile_shapes, start=1):
+        definition = str(UUID(int=index))
+        repo = f"airbyte/source-native-{index}"
+        entry = {
+            "dockerRepository": repo,
+            "dockerImageTag": "1.0.0",
+            "sourceDefinitionId": definition,
+            "language": "java",
+            "spec": {
+                "connectionSpecification": {
+                    "type": "object",
+                    "properties": {field: {**schema, "airbyte_secret": True}},
+                    "required": [field],
+                }
+            },
+        }
+        sources.append(entry)
+        profiles.append(
+            CredentialProfile.parse_obj(
+                {
+                    "id": f"fixture-{index}",
+                    "sourceDefinitionId": definition,
+                    "provider": "synthetic",
+                    "kind": "api_key",
+                    "mode": "MATERIAL",
+                    "secretFields": {"/" + field: "value"},
+                    "materialFieldTypes": {"/" + field: material_type},
+                }
+            )
+        )
+        registry.expect_request(f"/public/{repo}/1.0.0/metadata.yaml").respond_with_data(
+            f"data:\n  definitionId: {definition}\n  dockerRepository: {repo}\n  dockerImageTag: 1.0.0\n"
+        )
+        _image_blob(registry, repo, "1.0.0", _oci_layer({}))
+    sources.append({"dockerRepository": "airbyte/source-unknown", "dockerImageTag": "9.9.9"})
+    registry.expect_request("/public/airbyte/source-unknown/9.9.9/metadata.yaml").respond_with_data(
+        status=404
+    )
+    registry.expect_request("/v2/airbyte/source-unknown/manifests/9.9.9").respond_with_data(
+        status=404
+    )
+    result = inspect_catalogue(catalogue={"sources": sources}, profiles=profiles)
+    assert result["coverage"]["releasesDiscovered"] == 4
+    assert result["coverage"]["releasesWithOptions"] == 3
+    assert result["coverage"]["authenticationOptions"] == {"candidate": 3}
+    assert {
+        release["options"][0]["classification"]
+        for release in result["releases"]
+        if release["options"]
+    } == {category for _, _, _, category in profile_shapes}
+    assert "versioned_spec_unavailable" in result["releases"][-1]["issues"]
+    for record in result["candidates"]:
+        assert record["runtime"] is None
+        assert "manifestSha256" not in record["connector"]
+        assert "authenticators" not in record["connector"]
+
+
+def test_representative_catalogue_scale_preserves_every_unreachable_release(registry):
+    import re
+
+    scale = 300
+    registry.expect_request(
+        re.compile(r"/public/airbyte/source-native-[0-9]+/1.0.0/metadata.yaml")
+    ).respond_with_data(status=404)
+    registry.expect_request(
+        re.compile(r"/v2/airbyte/source-native-[0-9]+/manifests/1.0.0")
+    ).respond_with_data(status=429)
+    records = [
+        {
+            "sourceDefinitionId": str(UUID(int=index + 1)),
+            "dockerRepository": f"airbyte/source-native-{index}",
+            "dockerImageTag": "1.0.0",
+            "language": "python",
+            "spec": {"connectionSpecification": {"type": "object"}},
+        }
+        for index in range(scale)
+    ]
+    reports = inspect_catalogue(catalogue={"sources": records}, workers=8)
+    assert list(report["sourceImage"] for report in reports["releases"]) == sorted(
+        f"airbyte/source-native-{index}:1.0.0" for index in range(scale)
+    )
+    assert reports["coverage"]["releasesWithOptions"] == scale
+    assert reports["coverage"]["limitations"]["registry_rate_limited"] == scale
+    assert reports["coverage"]["authenticationOptions"] == {"unmanaged": scale}
+    assert reports["candidates"] == []
+
+
+def test_archive_rejects_symlink_ancestors_and_corrupted_cached_blobs(tmp_path):
+    malicious = _oci_layer({str(Path(MANIFEST_PATH).parent): None, MANIFEST_PATH: b"partial"})
+    with pytest.raises(InspectionError, match="unsafe_archive_ancestor"):
+        _layer_member(malicious, MANIFEST_PATH, time.monotonic() + 25)
+    cache = ContentCache(tmp_path)
+    original = b"release"
+    cache.put(original)
+    assert cache.get(f"sha256:{sha256(original)}", 100) == original
+    (tmp_path / sha256(original)).write_bytes(b"changed")
+    with pytest.raises(InspectionError, match="invalid_cached_digest"):
+        cache.get(f"sha256:{sha256(original)}", 100)
+
+
+def test_versioned_pin_uses_the_exact_older_native_spec(registry):
+    repository = "airbyte/source-historical"
+    definition = str(UUID(int=99))
+    spec = {"connectionSpecification": {"type": "object", "required": ["legacy_name"]}}
+    registry.expect_request(f"/public/{repository}/1.0.0/oss.json").respond_with_json(
+        {
+            "dockerRepository": repository,
+            "dockerImageTag": "1.0.0",
+            "sourceDefinitionId": definition,
+            "language": "java",
+            "spec": spec,
+        }
+    )
+    registry.expect_request(f"/public/{repository}/1.0.0/metadata.yaml").respond_with_data(
+        status=404
+    )
+    digest = _image_blob(registry, repository, "1.0.0", _oci_layer({}))
+    result = inspect_catalogue(catalogue={"sources": []}, pins=[f"{repository}:1.0.0@{digest}"])
+    (release,) = result["releases"]
+    assert release["definitionId"] == definition
+    assert release["sourceDigest"] == digest
+    assert release["specSha256"] == catalogue.canonical_sha256(spec)

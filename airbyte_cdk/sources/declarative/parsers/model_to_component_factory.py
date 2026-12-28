@@ -4016,6 +4016,14 @@ class ModelToComponentFactory:
             for key, value in {"name": name, "url_base": url_base}.items()
             if value is not None
         }
+        if self._managed_auth_policy is not None:
+            selected = self._managed_auth_policy.selected_authenticator(model, config)
+            authenticator = self._create_component_from_model(
+                model=selected, config=config, **nested_kwargs, **kwargs
+            )
+            if not isinstance(authenticator, DeclarativeAuthenticator):
+                raise ValueError("Selected component is not a declarative authenticator")
+            return authenticator
         authenticators = {
             key: self._create_component_from_model(
                 model=auth, config=config, **nested_kwargs, **kwargs

@@ -4,7 +4,7 @@
 
 import re
 from copy import deepcopy
-from typing import Any, Dict, Mapping, Set, Tuple, Union
+from typing import Any, Dict, Mapping, Optional, Set, Tuple, Union
 
 from airbyte_cdk.sources.declarative.parsers.custom_exceptions import (
     CircularReferenceException,
@@ -105,14 +105,23 @@ class ManifestReferenceResolver:
     until we find a key with the given path, or until there is nothing to traverse.
     """
 
+    def __init__(self, *, max_nodes: Optional[int] = None) -> None:
+        self._max_nodes = max_nodes
+        self._remaining_nodes = max_nodes
+
     def preprocess_manifest(self, manifest: Mapping[str, Any]) -> Dict[str, Any]:
         """
         :param manifest: incoming manifest that could have references to previously defined components
         :return:
         """
+        self._remaining_nodes = self._max_nodes
         return self._evaluate_node(manifest, manifest, set())  # type: ignore[no-any-return]
 
     def _evaluate_node(self, node: Any, manifest: Mapping[str, Any], visited: Set[Any]) -> Any:
+        if self._remaining_nodes is not None:
+            self._remaining_nodes -= 1
+            if self._remaining_nodes < 0:
+                raise ValueError("Manifest reference expansion exceeded the inspection limit")
         if isinstance(node, dict):
             evaluated_dict = {
                 k: deepcopy(v)
