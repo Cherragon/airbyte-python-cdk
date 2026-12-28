@@ -1,3 +1,5 @@
+> **Superseded where inconsistent:** implementation now follows [the revision 3 coordinated handoff](airbyte-integration-simplification/ABS-04-C-python-cdk-implementer.md). Retain the qualification goals and backlog; do not retain Contexts-mediated credential admission. Historical text below is preserved for traceability.
+
 # CQ-C — Automated connector qualification (implementation handoff)
 
 Status: authorized first independent feature workstream. Read [the CQ backlog](../backlog/connector-qualification.md) before implementation. Coordinate with the Platform CQ-P implementer on `feat/connector-qualification`.
