@@ -43,6 +43,7 @@ from airbyte_cdk.cli.connector_qualification.inspection import (
     selector_config,
 )
 from airbyte_cdk.cli.connector_qualification.material_inspection import (
+    VERIFIED_MATERIAL_BASE_IMAGES,
     MaterialInventory,
     MaterialOption,
     inspect_material_profile,
@@ -198,12 +199,10 @@ def _implementation(entry: Mapping[str, Any]) -> str:
     return languages.get(language, "unknown") if isinstance(language, str) else "unknown"
 
 
-def _base_cdk(metadata: Mapping[str, Any]) -> str | None:
+def _base_image(metadata: Mapping[str, Any]) -> str | None:
     options = metadata.get("connectorBuildOptions")
     base_image = options.get("baseImage") if isinstance(options, dict) else None
-    if isinstance(base_image, str) and "/source-declarative-manifest:" in base_image:
-        return base_image.split("/source-declarative-manifest:", 1)[1].partition("@")[0]
-    return None
+    return base_image if isinstance(base_image, str) else None
 
 
 def _profile_failure(error: Exception) -> str:
@@ -299,7 +298,12 @@ class CatalogueInspector:
                 str(error) if isinstance(error, InspectionError) else "metadata_hash_unsupported"
             )
 
-        report["baseCdkVersion"] = _base_cdk(metadata)
+        base_image = _base_image(metadata)
+        report["baseCdkVersion"] = (
+            base_image.split("/source-declarative-manifest:", 1)[1].partition("@")[0]
+            if base_image and "/source-declarative-manifest:" in base_image
+            else None
+        )
         source_digest = None
         image = DockerImage(
             release.repository, self.cache, offline=self.offline_digests is not None
@@ -498,6 +502,11 @@ class CatalogueInspector:
                             allowed_hosts=allowed_hosts,
                             account_kinds=self.material_kinds,
                         )
+                        if (
+                            not report.get("metadataSha256")
+                            or base_image not in VERIFIED_MATERIAL_BASE_IMAGES
+                        ):
+                            raise InspectionError("material_original_transport_unverified")
                         if not verified_manifest_sha:
                             if material_verification_error is not None:
                                 raise material_verification_error

@@ -49,7 +49,7 @@ oauth:
     allowedScopes: [data.read]
 ```
 
-Derivation uses the selected manifest authenticator's three direct schema field references, the source's explicit OAuth scopes, and the installed provider contract. It pins the selectors, validates the credential object reset, and verifies the initial provider origin. A fixed HTTPS authority or one complete origin lookup pinned by a profile constant can qualify. Unproven OAuth mappings stay visible with a reason. Other credential families use reviewed Platform profiles.
+Derivation uses the selected manifest authenticator's three direct schema field references, the source's explicit OAuth scopes, and the installed provider contract. It pins the selectors, validates the credential object reset, and verifies the initial provider origin. A fixed HTTPS authority or one complete origin lookup pinned by a profile constant can qualify. Unproven OAuth mappings stay visible with a reason. Material credentials can use reviewed Platform profiles or the generic generation described below.
 
 Static candidates retain typed string, JSON string and JSON object material. Renewable eligibility is limited to auth models already supported by the managed request path, a compatible pinned runtime, and an exact release host allowlist. Inactive or unknown selector branches, extra credential material, unsupported custom or dynamic execution, unverified native renewal, and unverified image artifacts are reported with reasons. A managed config migration must leave the submitted config unchanged. Legacy transport parameter selection still follows the original connector and the Platform's existing profile limits. Floating-point or supplementary Unicode values outside the verified Platform hash encoding surface produce explicit hash exceptions.
 
@@ -101,10 +101,37 @@ no shared runtime or token renewal. HTTP Basic needs an explicit username and
 password mapping. The Platform binding compares an unmarked public username
 with the username supplied by Account.
 
-The qualifier requires a fixed reviewed HTTPS authority, guards the request
-path and pagination, and relies on the original transport stripping the
-standard Authorization header on cross-origin redirects. Other API-key
-headers remain unsupported without an existing enforced redirect boundary.
+The qualifier checks credential references in active manifest mapping keys
+and values. It checks the request path and pagination, rejects non-authenticator
+Host and Authorization headers, and requires a fixed reviewed HTTPS authority.
+Standard Authorization relies on the reviewed original transport dropping the
+header on cross-origin redirects. Other API-key headers remain unsupported
+without an existing enforced redirect boundary.
+
+Generic candidates require versioned release metadata naming the exact public
+Airbyte base-image tag and digest in the reviewed set. A tag alone, an unknown
+digest, and an absent or different base image are insufficient evidence. This
+check applies to generic generation. Existing reviewed Platform profiles retain
+their own approval path.
+
+The supported tags have [public Docker Hub digests](https://hub.docker.com/r/airbyte/source-declarative-manifest/tags).
+The linked upstream sources use Requests sessions for the original declarative
+transport and lock Requests 2.32.5. See its
+[redirect authentication implementation](https://github.com/psf/requests/blob/v2.32.5/src/requests/sessions.py#L282-L301)
+and
+[Requests Cache transport delegation](https://github.com/requests-cache/requests-cache/blob/v1.2.1/requests_cache/session.py#L249-L254).
+
+| Base release | Reviewed upstream CDK source |
+| --- | --- |
+| 7.21.0 | [a7b09294](https://github.com/airbytehq/airbyte-python-cdk/tree/a7b09294b5fea52ba534fed375f6c923ca5ad7f1) |
+| 7.23.5 | [dd9558cc](https://github.com/airbytehq/airbyte-python-cdk/tree/dd9558cc86095883763d46fdb5834e6f88810fb6) |
+| 7.37.0 | [73ccaa90](https://github.com/airbytehq/airbyte-python-cdk/tree/73ccaa90aec2beddcf632f51701471430d59dfba) |
+| 7.47.0 | [39244c75](https://github.com/airbytehq/airbyte-python-cdk/tree/39244c75b8e7e11d6af28d9f05a3bc61fbd3482d) |
+| 7.49.0 | [bde4377f](https://github.com/airbytehq/airbyte-python-cdk/tree/bde4377f26e9a6bc8187cef03688ce3c8330c693) |
+| 7.52.0 | [36c1a5d9](https://github.com/airbytehq/airbyte-python-cdk/tree/36c1a5d9ff581f833d202aeeb97e18b09223becb) |
+| 7.53.0 | [e47853c6](https://github.com/airbytehq/airbyte-python-cdk/tree/e47853c69dda434e0e0e398dd79705aed3b4cbd4) |
+
+
 A service-account document can supply its own token endpoint. The typed JSON
 string and object templates require independent proof that the original
 connector constrains these destinations. The current automated inspection

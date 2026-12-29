@@ -84,19 +84,70 @@ _AUTH_KIND: dict[str, Kind] = {
     "json_string": "api_key",
     "json_object": "api_key",
 }
+# Exact upstream images whose tagged CDK HTTP client and Requests 2.32.5
+# redirect behavior were verified. See docs/cherragon/connector-qualification.md.
+_VERIFIED_BASE_DIGESTS = {
+    "7.21.0": "e762a6b8a462460626e9ffc8fdf70914ebc2be494335345f10bfe38ae279545f",
+    "7.23.5": "e18095bba3f7852bb7ae0a50d13fe532cee803cf8f273f5e8faf51fd93e401e4",
+    "7.37.0": "d5f6ec97c5b4a13d5c8ac2d0bb783d3c85a98d0634386f901e4a601cb3abe1c7",
+    "7.47.0": "b2ecb78040d4c4b42fa3537488d68a3b195f64b5fefcbc48ac0591479591a3f0",
+    "7.49.0": "349bbed19f7f62315db4f04d87e2b0b52f9fd4b1131d78d6a981db1681d627ad",
+    "7.52.0": "7c39c944ff5c04c60b2868d47c01ddd5d6f964d70da545002c6ae4cd42ffd0b6",
+    "7.53.0": "822aa650fe143876f56bf4f5ad3d93526b9fe89c1016b3e3444f7951111f5e99",
+}
+VERIFIED_MATERIAL_BASE_IMAGES = frozenset(
+    f"docker.io/airbyte/source-declarative-manifest:{version}@sha256:{digest}"
+    for version, digest in _VERIFIED_BASE_DIGESTS.items()
+)
+
 _UNSAFE_COMPONENTS = {"DynamicDeclarativeStream", "RequestPath", "AsyncRetriever"}
 _RELATIVE_PREFIX = re.compile(r"^/?[A-Za-z0-9_][A-Za-z0-9_.~-]*(?:/|$)")
+
+
+_REQUEST_DATA = {
+    "request_parameters",
+    "request_headers",
+    "request_body",
+    "request_body_data",
+    "request_body_json",
+}
+_HEADER_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+
+
+def _is_requester(value: Mapping[str, Any], parts: tuple[str, ...]) -> bool:
+    return (
+        value.get("type") == "HttpRequester"
+        and bool(parts)
+        and parts[-1] == "requester"
+        and not _REQUEST_DATA.intersection(parts)
+    )
 
 
 def _nodes(value: Any, parts: tuple[str, ...] = ()) -> Iterator[tuple[Any, tuple[str, ...]]]:
     yield value, parts
     if isinstance(value, dict):
+        requester = _is_requester(value, parts)
         for key, child in value.items():
-            if key not in {"definitions", "spec", "authenticator"}:
-                yield from _nodes(child, (*parts, key))
+            if not isinstance(key, str):
+                raise InspectionError("material_request_mapping_unverified")
+            if (not parts and key in {"definitions", "spec"}) or (
+                requester and key == "authenticator"
+            ):
+                continue
+            location = (*parts, key)
+            yield key, location
+            yield from _nodes(child, location)
     elif isinstance(value, list):
         for index, child in enumerate(value):
             yield from _nodes(child, (*parts, str(index)))
+
+
+def _safe_request_header(name: Any) -> bool:
+    return (
+        isinstance(name, str)
+        and _HEADER_NAME.fullmatch(name) is not None
+        and name.lower() not in {"host", "authorization"}
+    )
 
 
 def _relative_path(value: Any) -> bool:
@@ -133,6 +184,8 @@ def _configuration_reads(value: str, parser: Environment) -> Iterator[str]:
             if receiver is not None:
                 if (
                     node.node.attr != "get"
+                    or node.dyn_args is not None
+                    or node.dyn_kwargs is not None
                     or not node.args
                     or not isinstance(node.args[0], nodes.Const)
                     or not isinstance(node.args[0].value, str)
@@ -216,16 +269,19 @@ def inspect_material_profile(
         kind = value.get("type", "")
         if isinstance(kind, str) and (kind.startswith("Custom") or kind in _UNSAFE_COMPONENTS):
             raise InspectionError("material_request_surface_unverified")
-        if kind != "HttpRequester":
+        if value.get("inject_into") == "header" and not _safe_request_header(
+            value.get("field_name")
+        ):
+            raise InspectionError("material_request_headers_unverified")
+        if not _is_requester(value, parts):
             continue
         if not _relative_path(value.get("path")):
             raise InspectionError("material_request_path_unverified")
         if value.get("request_options_provider"):
             raise InspectionError("material_request_options_unverified")
-        headers = value.get("request_headers") or {}
-        if not isinstance(headers, dict) or any(
-            not isinstance(key, str) or key.lower() in {"host", "authorization"} or "{{" in key
-            for key in headers
+        headers = value.get("request_headers")
+        if headers is not None and (
+            not isinstance(headers, dict) or not all(_safe_request_header(key) for key in headers)
         ):
             raise InspectionError("material_request_headers_unverified")
 

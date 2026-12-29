@@ -92,11 +92,31 @@ def test_native_authorization_only_profile_pins_selected_branch():
         ({"url_base": "https://other.example.com/"}, "provider_origin_outside_release_allowlist"),
         ({"request_headers": {"Host": "other.example.com"}}, "material_request_headers_unverified"),
         (
+            {"request_headers": {"{% if true %}Host{% endif %}": "other.example.com"}},
+            "material_request_headers_unverified",
+        ),
+        (
+            {"request_parameters": {"{{ config['token'] }}": "value"}},
+            "material_secret_used_outside_authenticator",
+        ),
+        (
+            {
+                "request_body_json": {
+                    "spec": {"definitions": {"authenticator": "{{ config['token'] }}"}}
+                }
+            },
+            "material_secret_used_outside_authenticator",
+        ),
+        (
             {"request_parameters": {"a": "{{ config.get('token') }}"}},
             "material_secret_used_outside_authenticator",
         ),
         (
             {"request_parameters": {"a": "{{ config[parameters.key] }}"}},
+            "material_config_access_unverified",
+        ),
+        (
+            {"request_parameters": {"a": "{{ config.get('region', *config['defaults']) }}"}},
             "material_config_access_unverified",
         ),
     ],
@@ -130,3 +150,24 @@ def test_response_pagination_that_replaces_path_stays_unsupported():
     }
     with pytest.raises(InspectionError, match="material_request_surface_unverified"):
         _inspect(manifest)
+
+
+@pytest.mark.parametrize(
+    ("header", "expected_kind"),
+    [("Host", None), ("Authorization", None), ("X-Page", "bearer_token")],
+)
+def test_paginator_may_inject_only_safe_headers(header, expected_kind):
+    manifest = _manifest()
+    manifest["streams"][0]["retriever"]["paginator"] = {
+        "type": "DefaultPaginator",
+        "page_token_option": {
+            "type": "RequestOption",
+            "inject_into": "header",
+            "field_name": header,
+        },
+    }
+    if expected_kind:
+        assert _inspect(manifest).kind == expected_kind
+    else:
+        with pytest.raises(InspectionError, match="material_request_headers_unverified"):
+            _inspect(manifest)

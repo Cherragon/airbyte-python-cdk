@@ -609,8 +609,18 @@ def test_inline_request_authorization_does_not_appear_as_no_auth(registry):
     assert option["unsupported"] == ["request_authorization_header_unprofiled"]
 
 
+@pytest.mark.parametrize(
+    "base_image",
+    [
+        "docker.io/airbyte/source-declarative-manifest:7.49.0"
+        "@sha256:349bbed19f7f62315db4f04d87e2b0b52f9fd4b1131d78d6a981db1681d627ad",
+        "docker.io/airbyte/source-declarative-manifest:7.49.0",
+        "docker.io/airbyte/source-declarative-manifest:7.49.0@sha256:" + "1" * 64,
+        None,
+    ],
+)
 def test_generated_material_candidate_requires_digest_verified_original_manifest(
-    registry, tmp_path
+    registry, tmp_path, base_image
 ):
     from airbyte_cdk.cli.connector_qualification.material_inspection import MaterialInventory
     from airbyte_cdk.cli.connector_qualification.profiles import canonical_sha256
@@ -659,6 +669,7 @@ def test_generated_material_candidate_requires_digest_verified_original_manifest
   dockerRepository: {repository}
   dockerImageTag: 1.0.0
 """
+        + (f"  connectorBuildOptions:\n    baseImage: {base_image}\n" if base_image else "")
     )
     registry.expect_request(f"/public/{repository}/1.0.0/manifest.yaml").respond_with_data(raw)
     digest = _image_blob(registry, repository, "1.0.0", _oci_layer({MANIFEST_PATH: raw}))
@@ -693,6 +704,16 @@ def test_generated_material_candidate_requires_digest_verified_original_manifest
         )
 
     result = inspect()
+    from airbyte_cdk.cli.connector_qualification.material_inspection import (
+        VERIFIED_MATERIAL_BASE_IMAGES,
+    )
+
+    if base_image not in VERIFIED_MATERIAL_BASE_IMAGES:
+        assert result["candidates"] == []
+        assert result["releases"][0]["options"][0]["unsupported"] == [
+            "material_original_transport_unverified"
+        ]
+        return
     (candidate,) = result["candidates"]
     assert candidate["runtime"] is None
     assert candidate["profile"]["kind"] == "bearer_token"
