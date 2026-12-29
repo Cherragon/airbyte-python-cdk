@@ -42,6 +42,11 @@ from airbyte_cdk.cli.connector_qualification.inspection import (
     profile_matches,
     selector_config,
 )
+from airbyte_cdk.cli.connector_qualification.material_inspection import (
+    MaterialInventory,
+    MaterialOption,
+    inspect_material_profile,
+)
 from airbyte_cdk.cli.connector_qualification.profiles import (
     DIGEST_PATTERN,
     CredentialProfile,
@@ -57,7 +62,10 @@ from airbyte_cdk.cli.connector_qualification.schema import (
     schema_options,
     validate_connection_schema,
 )
-from airbyte_cdk.sources.declarative.auth.managed_auth_policy import ManagedAuthPolicy
+from airbyte_cdk.sources.declarative.auth.managed_auth_policy import (
+    REQUEST_AUTHORIZATION_HEADER,
+    ManagedAuthPolicy,
+)
 from airbyte_cdk.sources.declarative.auth.managed_oauth import ManagedCredentialsError
 from airbyte_cdk.sources.declarative.concurrent_declarative_source import (
     get_declarative_component_schema,
@@ -228,12 +236,20 @@ class CatalogueInspector:
         oauth_capabilities: Iterable[OAuthCapability],
         cache: ContentCache,
         channel: str,
+        material_inventory: MaterialInventory | None = None,
+        offline_digests: Mapping[str, str] | None = None,
     ):
         self.profiles: dict[str, list[CredentialProfile]] = defaultdict(list)
         for profile in sorted(profiles, key=lambda value: value.id):
             self.profiles[profile.source_definition_id].append(profile)
         self.runtime = runtime
         self.oauth_capabilities = tuple(oauth_capabilities)
+        self.material_options: dict[str, list[MaterialOption]] = defaultdict(list)
+        self.material_kinds = material_inventory.account_kinds if material_inventory else set()
+        if material_inventory:
+            for item in material_inventory.options:
+                self.material_options[item.source_image].append(item)
+        self.offline_digests = offline_digests
         self.cache = cache
         self.channel = channel
         self.manifest_schema = get_declarative_component_schema()
@@ -285,17 +301,27 @@ class CatalogueInspector:
 
         report["baseCdkVersion"] = _base_cdk(metadata)
         source_digest = None
-        image_doc = None
-        image = DockerImage(release.repository, self.cache)
+        image = DockerImage(
+            release.repository, self.cache, offline=self.offline_digests is not None
+        )
+        observed_digest: str | None
         try:
-            observed_digest, observed_image = image.manifest(release.tag)
+            if self.offline_digests is None:
+                observed_digest = image.tag_digest(release.tag)
+            else:
+                observed_digest = self.offline_digests.get(release.image)
+                if not observed_digest or not DIGEST_PATTERN.fullmatch(observed_digest):
+                    raise InspectionError("offline_release_digest_unavailable")
+                report["sourceDigestEvidence"] = "previous_report"
             if release.pinned_digest is not None and release.pinned_digest != observed_digest:
                 raise InspectionError("pinned_release_digest_mismatch")
-            source_digest, image_doc = observed_digest, observed_image
+            source_digest = observed_digest
             report["sourceDigest"] = source_digest
         except InspectionError as error:
             issues.append(str(error))
 
+        material_targets = self.material_options.get(release.image, [])
+        material_verification_error = None
         manifest: dict[str, Any] | None = None
         manifest_sha = None
         verified_manifest_sha = None
@@ -311,11 +337,12 @@ class CatalogueInspector:
 
             # Only candidate releases require the extra OCI layer reads. Other
             # entries can still report what their versioned manifest declares.
-            if image_doc is not None and (
+            if source_digest is not None and (
                 any(p.mode == "RENEWABLE_TOKEN" for p in profiles)
                 or (self.runtime is not None and applicable_capabilities)
             ):
                 try:
+                    _, image_doc = image.manifest(source_digest)
                     extracted = image.read_file(image_doc, MANIFEST_PATH)
                     if published is not None and extracted != published:
                         raise InspectionError("published_and_image_manifests_differ")
@@ -389,7 +416,12 @@ class CatalogueInspector:
                     )
                 except _PROFILE_ERRORS:
                     auth_issue = "manifest_selector_unresolved"
+            has_authorization_header = REQUEST_AUTHORIZATION_HEADER in types
+            types.discard(REQUEST_AUTHORIZATION_HEADER)
             category = classify(option, types, advanced_auth)
+            if has_authorization_header and category == "no_auth":
+                category = "custom_authentication"
+                auth_issue = "request_authorization_header_unprofiled"
             option_report: dict[str, Any] = {
                 "selectors": option.selectors,
                 "classification": category,
@@ -433,6 +465,55 @@ class CatalogueInspector:
                     )
                 except _PROFILE_ERRORS as error:
                     option_report["unsupported"].append(_profile_failure(error))
+
+            if not matches and material_targets and not option_report["unsupported"]:
+                for target in material_targets:
+                    if target.selectors != option.selectors or any(
+                        type(value) is not type(option.selectors[path])
+                        for path, value in target.selectors.items()
+                    ):
+                        continue
+                    try:
+                        if not source_digest or (
+                            target.source_digest != source_digest
+                            or target.spec_sha256 != spec_sha
+                            or target.definition_id != definition_id
+                            or "release_metadata_definition_mismatch" in issues
+                        ):
+                            raise InspectionError("material_inventory_release_mismatch")
+                        if target.template in {"json_string", "json_object"}:
+                            raise InspectionError("material_json_destination_unverified")
+                        if category != "static_material":
+                            raise InspectionError("material_selected_branch_not_static")
+                        if (
+                            not manifest
+                            or not manifest_sha
+                            or target.manifest_sha256 != manifest_sha
+                        ):
+                            raise InspectionError("material_inventory_manifest_unverified")
+                        profile = inspect_material_profile(
+                            target=target,
+                            option=option,
+                            manifest=manifest,
+                            allowed_hosts=allowed_hosts,
+                            account_kinds=self.material_kinds,
+                        )
+                        if not verified_manifest_sha:
+                            if material_verification_error is not None:
+                                raise material_verification_error
+                            try:
+                                _, image_doc = image.manifest(source_digest)
+                                extracted = image.read_file(image_doc, MANIFEST_PATH)
+                                if sha256(extracted) != manifest_sha:
+                                    raise InspectionError("published_and_image_manifests_differ")
+                                verified_manifest_sha = manifest_sha
+                                report["manifestEvidence"] = "oci_digest"
+                            except InspectionError as error:
+                                material_verification_error = error
+                                raise
+                        matches.append(profile)
+                    except _PROFILE_ERRORS as error:
+                        option_report["unsupported"].append(_profile_failure(error))
 
             for profile in matches:
                 try:
@@ -497,9 +578,13 @@ def inspect_catalogue(
     workers: int = 8,
     channel: str = "oss",
     previous: dict[str, Any] | None = None,
+    material_inventory: MaterialInventory | None = None,
+    offline_oci: bool = False,
 ) -> dict[str, Any]:
     if channel not in ("oss", "cloud") or not 1 <= workers <= 16:
         raise ValueError("Unsupported catalogue channel or worker count")
+    if offline_oci and (previous is None or cache is None or catalogue is None):
+        raise ValueError("Offline OCI replay requires a saved catalogue, previous report and cache")
     if runtime:
         runtime.check_pin()
     snapshot = (
@@ -510,8 +595,26 @@ def inspect_catalogue(
         )
     )
     releases, unknown = discover(snapshot, pins)
+    offline_digests = None
+    if offline_oci and previous is not None:
+        if previous.get("schemaVersion") != 1 or previous.get("registry") != channel:
+            raise InspectionError("offline_release_report_mismatch")
+        offline_digests = {}
+        for row in previous.get("releases", []):
+            name = row.get("sourceImage")
+            digest = row.get("sourceDigest")
+            if isinstance(name, str) and isinstance(digest, str):
+                if name in offline_digests:
+                    raise InspectionError("offline_release_report_mismatch")
+                offline_digests[name] = digest
     inspector = CatalogueInspector(
-        profiles, runtime, oauth_capabilities, ContentCache(cache), channel
+        profiles,
+        runtime,
+        oauth_capabilities,
+        ContentCache(cache),
+        channel,
+        material_inventory,
+        offline_digests,
     )
     with ThreadPoolExecutor(max_workers=workers) as pool:
         reports = list(pool.map(inspector.inspect, releases))

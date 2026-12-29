@@ -47,6 +47,8 @@ from airbyte_cdk.sources.declarative.requesters.request_option import RequestOpt
 from airbyte_cdk.sources.declarative.spec.spec import Spec
 from airbyte_cdk.sources.streams.managed_request import ManagedRequestAuthenticator
 
+REQUEST_AUTHORIZATION_HEADER = "RequestAuthorizationHeader"
+
 _MODELS: Dict[str, Type[BaseModel]] = {
     "OAuthAuthenticator": OAuthModel,
     "SessionTokenAuthenticator": SessionModel,
@@ -163,6 +165,13 @@ class ManagedAuthPolicy:
                     observed.add(kind)
                 elif kind == "HttpRequester" and not node.get("authenticator"):
                     observed.add("NoAuth")
+                if observe_only and kind == "HttpRequester":
+                    headers = node.get("request_headers")
+                    if isinstance(headers, dict) and any(
+                        isinstance(name, str) and name.lower() == "authorization"
+                        for name in headers
+                    ):
+                        observed.add(REQUEST_AUTHORIZATION_HEADER)
                 if isinstance(kind, str) and kind in _MODELS and not observe_only:
                     model = _MODELS[kind].parse_obj(node)
                     identity = fingerprint(model)

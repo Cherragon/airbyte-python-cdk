@@ -64,3 +64,60 @@ The tests use the original Gmail 1.0.2 release manifest (SHA-256 `8df73145a5c1b0
 Add `--qualify-fixtures` to the catalogue command when running from this checkout. It runs the existing pytest CHECK, DISCOVER and READ fixture for the matching Gmail release, profile and selected auth surface. The report records the exact candidate hash, tested source and fixture hashes, pytest node, phase outcomes and execution environment. Its local-source evidence reports `runtimeImageExecuted: false` and `realProviderAccessed: false`. Candidate artifacts retain the `inspected` evidence expected at this stage.
 
 Pass the last report with `--previous` to reuse unchanged passing fixture evidence. A change to the candidate, source or fixture invalidates the earlier evidence. The report indicates failed or unavailable fixtures and stale evidence, and runs the applicable changed fixtures. Operator approval remains a separate step.
+
+
+### Docker Hub access
+
+Tag discovery uses the registry's OCI manifest HEAD response. Shared-runtime
+qualification fetches the necessary manifests and layers by digest, reusing
+verified content under `--cache`. Set `DOCKER_HUB_USERNAME` and
+`DOCKER_HUB_TOKEN` together in the environment for authenticated reads.
+The token should have read-only access.
+
+Temporary throttling and server failures are retried within the request budget.
+A quota exhaustion or a retry delay beyond that budget is reported as an
+inspection issue. Reuse the catalogue snapshot and cache after the quota
+window resets.
+
+The catalogue reports an explicit Authorization header as unqualified when the
+selected requester would otherwise be classified as no-auth.
+
+### Generate material candidate profiles
+
+Use `--material-inventory` with a version 1 JSON document. Set
+`accountKinds` from the installation's existing Vault material contract.
+Each `options` entry identifies the exact `sourceImage`, `sourceDigest`,
+`definitionId`, `specSha256`, `manifestSha256`, selected `selectors`, Account
+`provider` key, and `template`. The options are qualification inputs and
+provide no Account grant. Use the existing Account provider key when one has
+already been assigned.
+
+The `api_key`, `bearer_token`, and `basic` templates use native material in
+the original image. The qualifier compares the branch and exact release
+against the inventory, checks the resolved requester's credential fields and
+destination, and verifies the original manifest against digest-pinned image
+content before it emits a candidate. Bearer material uses `MATERIAL`, with
+no shared runtime or token renewal. HTTP Basic needs an explicit username and
+password mapping. The Platform binding compares an unmarked public username
+with the username supplied by Account.
+
+The qualifier requires a fixed reviewed HTTPS authority, guards the request
+path and pagination, and relies on the original transport stripping the
+standard Authorization header on cross-origin redirects. Other API-key
+headers remain unsupported without an existing enforced redirect boundary.
+A service-account document can supply its own token endpoint. The typed JSON
+string and object templates require independent proof that the original
+connector constrains these destinations. The current automated inspection
+reports such rows as unverified unless an existing reviewed Platform profile
+already applies. An object template needs a public schema validation example.
+
+Platform still validates the generated envelopes and requires explicit
+release approval. Static and renewable approvals retain their existing
+different runtime contracts.
+
+Use `--offline-oci` with a saved `--catalogue`, a trusted prior report in
+`--previous`, and `--cache` if Docker Hub throttles the rerun. The replay
+keeps the prior exact digest instead of resolving the tag again. Required
+manifests and layers must already be available in the content cache and
+are verified by digest. The report distinguishes replayed digests, missing
+release pins, and missing cached content.
