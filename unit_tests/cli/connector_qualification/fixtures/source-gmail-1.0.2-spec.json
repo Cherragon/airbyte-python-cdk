@@ -1,0 +1,174 @@
+{
+  "advanced_auth": {
+    "auth_flow_type": "oauth2.0",
+    "oauth_config_specification": {
+      "complete_oauth_output_specification": {
+        "additionalProperties": false,
+        "properties": {
+          "refresh_token": {
+            "path_in_connector_config": [
+              "credentials",
+              "client_refresh_token"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "complete_oauth_server_input_specification": {
+        "additionalProperties": false,
+        "properties": {
+          "client_id": {
+            "type": "string"
+          },
+          "client_secret": {
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "complete_oauth_server_output_specification": {
+        "additionalProperties": false,
+        "properties": {
+          "client_id": {
+            "path_in_connector_config": [
+              "credentials",
+              "client_id"
+            ],
+            "type": "string"
+          },
+          "client_secret": {
+            "path_in_connector_config": [
+              "credentials",
+              "client_secret"
+            ],
+            "type": "string"
+          }
+        },
+        "type": "object"
+      },
+      "oauth_connector_input_specification": {
+        "access_token_url": "https://oauth2.googleapis.com/token?{{client_id_param}}&{{client_secret_param}}&{{auth_code_param}}&{{redirect_uri_param}}&grant_type=authorization_code",
+        "consent_url": "https://accounts.google.com/o/oauth2/v2/auth?{{client_id_param}}&{{redirect_uri_param}}&response_type=code&{{scopes_param}}&access_type=offline&{{state_param}}&include_granted_scopes=true&prompt=consent",
+        "extract_output": [
+          "refresh_token"
+        ],
+        "scopes": [
+          {
+            "scope": "https://www.googleapis.com/auth/gmail.modify"
+          }
+        ],
+        "scopes_join_strategy": "space"
+      }
+    },
+    "predicate_key": [
+      "credentials",
+      "auth_type"
+    ],
+    "predicate_value": "Client"
+  },
+  "connectionSpecification": {
+    "$schema": "http://json-schema.org/draft-07/schema#",
+    "additionalProperties": true,
+    "properties": {
+      "credentials": {
+        "description": "Credentials for connecting to the Gmail API",
+        "oneOf": [
+          {
+            "properties": {
+              "auth_type": {
+                "const": "Client",
+                "type": "string"
+              },
+              "client_id": {
+                "airbyte_secret": true,
+                "description": "Enter your Google application's Client ID. See <a href='https://developers.google.com/identity/protocols/oauth2'>Google's documentation</a> for more information.",
+                "title": "Client ID",
+                "type": "string"
+              },
+              "client_refresh_token": {
+                "airbyte_secret": true,
+                "description": "Enter your Google application's refresh token. See <a href='https://developers.google.com/identity/protocols/oauth2'>Google's documentation</a> for more information.",
+                "title": "Refresh Token",
+                "type": "string"
+              },
+              "client_secret": {
+                "airbyte_secret": true,
+                "description": "Enter your Google application's Client Secret. See <a href='https://developers.google.com/identity/protocols/oauth2'>Google's documentation</a> for more information.",
+                "title": "Client Secret",
+                "type": "string"
+              }
+            },
+            "required": [
+              "auth_type",
+              "client_id",
+              "client_secret",
+              "client_refresh_token"
+            ],
+            "title": "Authenticate via Google (OAuth)",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "auth_type": {
+                "const": "Service",
+                "type": "string"
+              },
+              "service_account_info": {
+                "airbyte_secret": true,
+                "description": "The JSON key of the service account to use for authorization. Read more <a href=\"https://cloud.google.com/iam/docs/creating-managing-service-account-keys#creating_service_account_keys\">here</a>.",
+                "examples": [
+                  "{ \"type\": \"service_account\", \"project_id\": YOUR_PROJECT_ID, \"private_key_id\": YOUR_PRIVATE_KEY, ... }"
+                ],
+                "title": "Service Account Information.",
+                "type": "string"
+              }
+            },
+            "required": [
+              "auth_type",
+              "service_account_info"
+            ],
+            "title": "Service Account Key Authentication",
+            "type": "object"
+          }
+        ],
+        "order": 0,
+        "title": "Authentication",
+        "type": "object"
+      },
+      "include_spam_and_trash": {
+        "default": false,
+        "description": "Include drafts/messages from SPAM and TRASH in the results. Defaults to false.",
+        "order": 1,
+        "title": "Include Spam & Trash",
+        "type": "boolean"
+      },
+      "num_workers": {
+        "default": 5,
+        "description": "Number of concurrent workers used when syncing. Higher values result in faster syncs but may trigger rate limiting on lower-tier Gmail API quotas. The default works well for most accounts; if you see frequent rate-limit errors in sync logs, reduce this value.",
+        "maximum": 10,
+        "minimum": 2,
+        "order": 2,
+        "title": "Number of concurrent workers",
+        "type": "integer"
+      },
+      "start_date": {
+        "description": "UTC date and time in the format YYYY-MM-DDTHH:MM:SSZ. Only messages, threads, and drafts received on or after this date will be replicated. If not set, all historical data will be replicated.",
+        "examples": [
+          "2020-01-01T00:00:00Z"
+        ],
+        "format": "date-time",
+        "order": 3,
+        "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$",
+        "title": "Start date",
+        "type": "string"
+      }
+    },
+    "required": [
+      "credentials"
+    ],
+    "type": "object"
+  },
+  "supportsDBT": false,
+  "supportsNormalization": false
+}

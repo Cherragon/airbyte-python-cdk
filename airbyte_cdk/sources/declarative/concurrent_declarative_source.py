@@ -49,7 +49,11 @@ from airbyte_cdk.models.airbyte_protocol_serializers import AirbyteMessageSerial
 from airbyte_cdk.sources import Source
 from airbyte_cdk.sources.concurrent_source.concurrent_source import ConcurrentSource
 from airbyte_cdk.sources.connector_state_manager import ConnectorStateManager
-from airbyte_cdk.sources.declarative.auth.managed_auth_policy import ManagedAuthPolicy, reject
+from airbyte_cdk.sources.declarative.auth.managed_auth_policy import (
+    ManagedAuthPolicy,
+    reject,
+    unchanged_managed_config,
+)
 from airbyte_cdk.sources.declarative.auth.managed_oauth import ManagedCredentials
 from airbyte_cdk.sources.declarative.checks import COMPONENTS_CHECKER_TYPE_MAPPING
 from airbyte_cdk.sources.declarative.checks.connection_checker import ConnectionChecker
@@ -151,6 +155,17 @@ def get_declarative_component_schema() -> Dict[str, Any]:
         raise FileNotFoundError(
             f"Failed to read manifest component json schema required for deduplication: {e}"
         )
+
+
+def resolve_manifest(
+    manifest: Dict[str, Any], *, max_reference_nodes: Optional[int] = None
+) -> Dict[str, Any]:
+    """Resolve and propagate the declarative components used by the source factory."""
+    manifest.setdefault("type", "DeclarativeSource")
+    resolved = ManifestReferenceResolver(max_nodes=max_reference_nodes).preprocess_manifest(
+        manifest
+    )
+    return ManifestComponentTransformer().propagate_types_and_parameters("", resolved, {})
 
 
 def validate_manifest(manifest: Mapping[str, Any], schema: Mapping[str, Any]) -> None:
@@ -292,21 +307,27 @@ class ConcurrentDeclarativeSource(Source):
         )
 
         # resolve all components in the manifest
-        self._source_config = self._pre_process_manifest(dict(source_config))
+        self._source_config = resolve_manifest(dict(source_config))
         # validate resolved manifest against the declarative component schema
         self._validate_source()
         # apply additional post-processing to the manifest
         self._post_process_manifest()
         if managed_credentials is not None:
             self._constructor.install_managed_authentication(
-                ManagedAuthPolicy(managed_credentials, self._source_config)
+                ManagedAuthPolicy(
+                    managed_credentials, self._source_config, config, check_config_migrations=True
+                )
             )
 
         spec: Optional[Mapping[str, Any]] = self._source_config.get("spec")
         self._spec_component: Optional[Spec] = (
             self._constructor.create_component(SpecModel, spec, dict()) if spec else None
         )
-        self._config = self._migrate_and_transform_config(config_path, config) or {}
+        self._config: Config
+        if managed_credentials is not None:
+            self._config = unchanged_managed_config(self._spec_component, config or {})
+        else:
+            self._config = self._migrate_and_transform_config(config_path, config) or {}
         # `check` may temporarily overlay values onto `self._config` (see
         # `_config_overridden_for_check`). The manifest's `config_validations` express intent about the
         # config as supplied, so they must run against it rather than against a check-time overlay.
@@ -340,39 +361,6 @@ class ConcurrentDeclarativeSource(Source):
             queue=queue,
             message_repository=self._message_repository,
         )
-
-    def _pre_process_manifest(self, manifest: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Preprocesses the provided manifest dictionary by resolving any manifest references.
-
-        This method modifies the input manifest in place, resolving references using the
-        ManifestReferenceResolver to ensure all references within the manifest are properly handled.
-
-        Args:
-            manifest (Dict[str, Any]): The manifest dictionary to preprocess and resolve references in.
-
-        Returns:
-            None
-        """
-        # For ease of use we don't require the type to be specified at the top level manifest, but it should be included during processing
-        manifest = self._fix_source_type(manifest)
-        # Resolve references in the manifest
-        resolved_manifest = ManifestReferenceResolver().preprocess_manifest(manifest)
-        # Propagate types and parameters throughout the manifest
-        propagated_manifest = ManifestComponentTransformer().propagate_types_and_parameters(
-            "", resolved_manifest, {}
-        )
-
-        return propagated_manifest
-
-    def _fix_source_type(self, manifest: Dict[str, Any]) -> Dict[str, Any]:
-        """
-        Fix the source type in the manifest. This is necessary because the source type is not always set in the manifest.
-        """
-        if "type" not in manifest:
-            manifest["type"] = "DeclarativeSource"
-
-        return manifest
 
     def _post_process_manifest(self) -> None:
         """
@@ -983,7 +971,7 @@ class ConcurrentDeclarativeSource(Source):
 
         Walks the whole manifest, since an authenticator can sit under any requester, inside a
         `SelectiveAuthenticator`, or in a `ConditionalStreams` branch. Callers pass `self._source_config`,
-        which is post-`_pre_process_manifest`, so a `$ref`-ed authenticator is already inlined and
+        which is after `resolve_manifest`, so a `$ref`-ed authenticator is already inlined and
         carries its own `type`.
 
         `is not None` rather than truthiness because `refresh_token_updater: {}` takes every default and

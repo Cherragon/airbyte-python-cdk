@@ -2,19 +2,16 @@
 
 How a low-code connector gets access tokens for an account that it does not hold the login of. The code is in [`managed_oauth.py`](../../airbyte_cdk/sources/declarative/auth/managed_oauth.py) and [`managed_auth_policy.py`](../../airbyte_cdk/sources/declarative/auth/managed_auth_policy.py).
 
-- **Contexts** admits the workload and names one attempt.
-- **Account** holds the login. It issues short-lived access tokens for the admitted attempt.
-- **The platform** writes the attempt into a file that only the source container and its init container can read.
+- **Airbyte Platform** establishes and settles the credential attempt with Account for its native workload. The initializer writes the attempt into a file that only the source container and its init container can read.
+- **Account** holds the login, verifies the authorized credential use and issues short-lived access tokens for the attempt.
 - **This runtime** runs the connector's original manifest and asks Account for tokens.
 
 The connector never receives a provider refresh token, and nothing falls back to the provider's own refresh. Connectors are not forked or rebuilt.
 
 ```text
-Contexts ──admission receipt──> platform init ──attempt file──> shared runtime ──API calls──> provider
-                                                                    │    ▲
-                                                 attempt id + secret│    │access token
-                                                                    ▼    │
-                                                                   Account
+Airbyte Platform <── establishes and settles attempts ──> Account
+Initializer ── attempt file ──> shared runtime ── API calls ──> provider
+                                shared runtime <── token requests ──> Account
 ```
 
 ## Attempt file
@@ -66,8 +63,13 @@ The platform sets `AIRBYTE_MANAGED_CREDENTIALS_FILE` only for managed jobs. If t
 - a receipt that does not have exactly the five IDs above, each canonical and not zero;
 - a receipt whose tenant, workspace or attempt differs from the ones in `oauth`;
 - a command, installed CDK version or manifest digest other than the approved one;
-- a manifest with custom code, dynamic streams, or rules that rewrite the config;
-- an authenticator at a path that is not approved, or an approved one that an unapproved component shares.
+- a manifest with active custom code, dynamic streams, config transformations or check overrides;
+- a managed configuration that would be changed by a connector config migration;
+- a missing or inactive approved authenticator, or an approved authenticator identity shared by an unapproved active component.
+
+The version 2 wire key `scope.admission` carries the Account attempt receipt. The runtime checks the receipt against the token request identity and enforces the file's lease expiry. Platform owns the attempt lifecycle.
+
+An approval for a `SelectiveAuthenticator` identifies the selected leaf in the resolved manifest, for example `/streams/0/retriever/requester/authenticator/authenticators/Client`. The runtime resolves the selection from the connector config and constructs only that option. An approved direct authenticator still uses the requester path ending in `/authenticator`.
 
 A refusal at startup is reported as an error trace whose `internal_message` gives the reason. The reason never holds a secret or a value from the file's `oauth` part other than `expires_at`.
 

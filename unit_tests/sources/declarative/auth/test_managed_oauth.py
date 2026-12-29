@@ -245,7 +245,7 @@ def test_delegated_receipt_uses_the_existing_data_plane(service):
     credentials = ManagedCredentials._from_document(delegated_document(service.token_url))
     authenticator = ManagedOauth2Authenticator(credentials)
     assert authenticator.get_access_token() == "token-1"
-    assert credentials.scope.admission.attempt_id == ATTEMPT
+    assert credentials.scope.attempt_receipt.attempt_id == ATTEMPT
 
 
 @pytest.mark.parametrize("field", ["attempt_id", "tenant_id", "workspace_id"])
@@ -2200,3 +2200,245 @@ def test_manifests_that_rewrite_the_config_are_refused(attempt_file, rule):
     assert "Config migrations" in error.value.internal_message
     manifest["spec"]["config_normalization_rules"][rule] = []
     ManagedAuthPolicy(ManagedCredentials.from_environment(), manifest)
+
+
+GMAIL_MANIFEST = Path(__file__).parent / "fixtures" / "source-gmail-1.0.2-manifest.yaml"
+GMAIL_MANIFEST_SHA256 = "8df73145a5c1b0c6f1995fdabdc3a595cb90a849ecf82a5dd80ed46e0a716ef0"
+
+
+@pytest.mark.parametrize("operation", ["CHECK", "DISCOVER", "READ"])
+def test_gmail_1_0_2_explicit_client_uses_the_shared_runtime(
+    operation, attempt_file, service, tmp_path, monkeypatch, requests_mock
+):
+    import hashlib
+
+    from airbyte_cdk.cli.source_declarative_manifest import _run
+    from airbyte_cdk.models import ConfiguredAirbyteCatalogSerializer
+
+    assert hashlib.sha256(GMAIL_MANIFEST.read_bytes()).hexdigest() == GMAIL_MANIFEST_SHA256
+    monkeypatch.setattr(_run, "LOCAL_MANIFEST_PATH", GMAIL_MANIFEST)
+    monkeypatch.setattr(_run, "installed_version", lambda _: "7.53.0+fixture")
+    config = {
+        "credentials": {
+            "auth_type": "Client",
+            "client_id": "synthetic-client",
+            "client_secret": MANAGED_CREDENTIAL_PLACEHOLDER,
+            "client_refresh_token": MANAGED_CREDENTIAL_PLACEHOLDER,
+        },
+        "start_date": "2026-12-01T00:00:00Z",
+        "include_spam_and_trash": False,
+    }
+    config_path = tmp_path / "config.json"
+    config_path.write_text(json.dumps(config))
+    doc = attempt_document(service.token_url)
+    doc["scope"].update(
+        operation=operation,
+        manifest_sha256=GMAIL_MANIFEST_SHA256,
+        authenticators={
+            f"/streams/{i}/retriever/requester/authenticator/authenticators/Client": "OAuthAuthenticator"
+            for i in range(8)
+        }
+        | {
+            f"/streams/{i}/retriever/partition_router/parent_stream_configs/0/stream/retriever/requester/authenticator/authenticators/Client": "OAuthAuthenticator"
+            for i in (3, 5, 7)
+        },
+    )
+    attempt_file.write_text(json.dumps(doc))
+    catalog = (
+        CatalogBuilder().with_stream(ConfiguredAirbyteStreamBuilder().with_name("messages")).build()
+    )
+    args = [operation.lower(), "--config", str(config_path)]
+    if operation == "READ":
+        catalog_path = tmp_path / "catalog.json"
+        catalog_path.write_text(json.dumps(ConfiguredAirbyteCatalogSerializer.dump(catalog)))
+        args += ["--catalog", str(catalog_path)]
+
+    requests_mock.post(service.token_url, real_http=True)
+    profile = {"emailAddress": "fixture@example.invalid", "messagesTotal": 7}
+    provider = requests_mock.get(
+        "https://gmail.googleapis.com/gmail/v1/users/me/profile",
+        request_headers={"Authorization": "Bearer token-1"},
+        json=profile,
+    )
+    if operation == "READ":
+        service.answer(token("token-1"), token("token-2"))
+        messages_url = "https://gmail.googleapis.com/gmail/v1/users/me/messages"
+        expired = requests_mock.get(
+            messages_url,
+            request_headers={"Authorization": "Bearer token-1"},
+            status_code=401,
+        )
+        first = requests_mock.get(
+            f"{messages_url}?maxResults=500",
+            request_headers={"Authorization": "Bearer token-2"},
+            json={"messages": [{"id": "id-1"}], "nextPageToken": "page-2"},
+        )
+        second = requests_mock.get(
+            f"{messages_url}?pageToken=page-2&maxResults=500",
+            request_headers={"Authorization": "Bearer token-2"},
+            json={"messages": [{"id": "id-2"}]},
+        )
+    source = _run._get_managed_source(args, ManagedCredentials.from_environment())
+    logger = logging.getLogger("gmail-1.0.2-fixture")
+    if operation == "CHECK":
+        assert source.check(logger, config).status.value == "SUCCEEDED"
+    elif operation == "DISCOVER":
+        assert {s.name for s in source.discover(logger, config).streams} == {
+            "profile",
+            "drafts",
+            "labels",
+            "labels_details",
+            "messages",
+            "messages_details",
+            "threads",
+            "threads_details",
+        }
+    else:
+        output = read(source, config, catalog)
+        assert not output.errors
+        assert [record.record.data for record in output.records] == [{"id": "id-1"}, {"id": "id-2"}]
+        assert expired.call_count == first.call_count == second.call_count == 1
+
+    budget = source._constructor._api_budget
+    assert budget._policies[0]._bucket.rates[0].limit == 15000
+    assert source._concurrent_source._initial_number_partitions_to_generate == 2
+    assert provider.call_count == (1 if operation == "CHECK" else 0)
+    assert len(service.requests) == {"DISCOVER": 0, "CHECK": 1, "READ": 2}[operation]
+    assert len(requests_mock.request_history) == {"DISCOVER": 0, "CHECK": 2, "READ": 5}[operation]
+    assert json.loads(config_path.read_text()) == config
+
+
+@pytest.fixture
+def selected_oauth_requester(attempt_file, service, provider):
+    login = {
+        "type": "OAuthAuthenticator",
+        "token_refresh_endpoint": provider.token_url,
+        "client_id": "{{ config['client_id'] }}",
+        "client_secret": "{{ config['client_secret'] }}",
+        "refresh_token": "{{ config['refresh_token'] }}",
+    }
+    selector = {
+        "type": "SelectiveAuthenticator",
+        "authenticator_selection_path": ["login", "type"],
+        "authenticators": {"Client/Auth": login, "Native": login},
+    }
+    requester = {
+        "type": "HttpRequester",
+        "url": service.url + API_PATH,
+        "authenticator": selector,
+    }
+    manifest = {"streams": [{"retriever": {"requester": requester}}]}
+    approval = "/streams/0/retriever/requester/authenticator/authenticators/Client~1Auth"
+    doc = json.loads(attempt_file.read_text())
+    doc["scope"]["authenticators"] = {approval: "OAuthAuthenticator"}
+    attempt_file.write_text(json.dumps(doc))
+    return manifest, requester
+
+
+def test_selector_skips_inactive_matching_authenticator(
+    service, selected_oauth_requester, provider
+):
+    from airbyte_cdk.sources.declarative.models import HttpRequester as RequesterModel
+
+    manifest, requester = selected_oauth_requester
+    config = {**CONFIG, "login": {"type": "Client/Auth"}}
+    factory = ModelToComponentFactory()
+    factory.install_managed_authentication(
+        ManagedAuthPolicy(ManagedCredentials.from_environment(), manifest, config)
+    )
+    actual = factory.create_component(RequesterModel, requester, config, name="approved-client")
+
+    service.accepted = {"Bearer token-1"}
+    assert actual.send_request().status_code == 200
+    assert len(service.requests) == 1
+    assert not provider.requests
+
+
+@pytest.mark.parametrize("selection", ["Native", "typo", None])
+def test_selector_rejects_unapproved_or_missing_selection(
+    selected_oauth_requester, service, selection
+):
+    manifest, _ = selected_oauth_requester
+    config = {"login": {"type": selection}} if selection else {}
+    with pytest.raises(AirbyteTracedException):
+        ManagedAuthPolicy(ManagedCredentials.from_environment(), manifest, config)
+    assert not service.requests
+
+
+def test_selector_rejects_dpath_ambiguity(selected_oauth_requester, service):
+    manifest, requester = selected_oauth_requester
+    requester["authenticator"]["authenticator_selection_path"] = ["*", "type"]
+    config = {"first": {"type": "Client/Auth"}, "second": {"type": "Native"}}
+    with pytest.raises(AirbyteTracedException, match="cannot use") as error:
+        ManagedAuthPolicy(ManagedCredentials.from_environment(), manifest, config)
+    assert "ambiguous" in error.value.internal_message
+    assert not service.requests
+
+
+def test_factory_rejects_drift_after_selector_policy_is_compiled(selected_oauth_requester, service):
+    from airbyte_cdk.sources.declarative.models import HttpRequester as RequesterModel
+
+    manifest, requester = selected_oauth_requester
+    config = {"login": {"type": "Client/Auth"}}
+    factory = ModelToComponentFactory()
+    factory.install_managed_authentication(
+        ManagedAuthPolicy(ManagedCredentials.from_environment(), manifest, config)
+    )
+    config["login"]["type"] = "Native"
+    with pytest.raises(AirbyteTracedException, match="cannot use") as error:
+        factory.create_component(RequesterModel, requester, config, name="approved-client")
+    assert "differs" in error.value.internal_message
+    assert not service.requests
+
+
+def test_selector_rejects_identical_active_authenticator_at_unapproved_requester(
+    selected_oauth_requester, service
+):
+    manifest, requester = selected_oauth_requester
+    manifest["streams"].append(
+        {"retriever": {"requester": {**requester, "url": service.url + "/other"}}}
+    )
+    with pytest.raises(AirbyteTracedException, match="cannot use") as error:
+        ManagedAuthPolicy(
+            ManagedCredentials.from_environment(), manifest, {"login": {"type": "Client/Auth"}}
+        )
+    assert "unapproved component" in error.value.internal_message
+    assert not service.requests
+
+
+def test_managed_config_migration_cannot_change_credential_relevant_json_types():
+    from airbyte_cdk.sources.declarative.auth.managed_auth_policy import unchanged_managed_config
+    from airbyte_cdk.sources.declarative.models import Spec as SpecModel
+
+    config = {"credentials": {"use_alternate_endpoint": True}}
+    spec = ModelToComponentFactory().create_component(
+        SpecModel,
+        {
+            "type": "Spec",
+            "connection_specification": {"type": "object"},
+            "config_normalization_rules": {
+                "type": "ConfigNormalizationRules",
+                "config_migrations": [
+                    {
+                        "type": "ConfigMigration",
+                        "transformations": [
+                            {
+                                "type": "ConfigAddFields",
+                                "fields": [
+                                    {
+                                        "type": "AddedFieldDefinition",
+                                        "path": ["credentials", "use_alternate_endpoint"],
+                                        "value": 1,
+                                    }
+                                ],
+                            }
+                        ],
+                    }
+                ],
+            },
+        },
+        {},
+    )
+    with pytest.raises(AirbyteTracedException, match="cannot use"):
+        unchanged_managed_config(spec, config)
+    assert config["credentials"]["use_alternate_endpoint"] is True
