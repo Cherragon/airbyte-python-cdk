@@ -20,6 +20,7 @@ from airbyte_cdk.cli.connector_qualification.artifacts import (
 )
 from airbyte_cdk.cli.connector_qualification.catalogue import inspect_catalogue
 from airbyte_cdk.cli.connector_qualification.evidence import qualify_fixtures
+from airbyte_cdk.cli.connector_qualification.material_inspection import MaterialInventory
 from airbyte_cdk.cli.connector_qualification.profiles import (
     AccountCapabilities,
     CredentialProfile,
@@ -56,6 +57,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         type=Path,
         help="Public, versioned description of installed Account OAuth capabilities (YAML).",
     )
+    parser.add_argument(
+        "--material-inventory",
+        type=Path,
+        help="Exact release and branch inputs for material profile generation (JSON).",
+    )
     parser.add_argument("--runtime", type=Path, help="Exact Platform ManagedRuntimeRelease JSON.")
     parser.add_argument(
         "--cache", type=Path, help="Directory for digest-verified public OCI content."
@@ -67,6 +73,11 @@ def main(argv: Sequence[str] | None = None) -> None:
         "--qualify-fixtures",
         action="store_true",
         help="Run applicable, version-bound pytest fixtures in this source checkout.",
+    )
+    parser.add_argument(
+        "--offline-oci",
+        action="store_true",
+        help="Replay OCI digests from --previous using --cache, without contacting the image registry.",
     )
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--output", type=Path, help="Write JSON atomically to this path.")
@@ -97,6 +108,11 @@ def main(argv: Sequence[str] | None = None) -> None:
             else None,
             profiles=profiles.values(),
             oauth_capabilities=capabilities.oauth if capabilities else (),
+            material_inventory=MaterialInventory.parse_raw(
+                _bounded(args.material_inventory, MAX_CATALOGUE)
+            )
+            if args.material_inventory
+            else None,
             runtime=RuntimeRelease.parse_raw(_bounded(args.runtime, MAX_DOCUMENT))
             if args.runtime
             else None,
@@ -105,6 +121,7 @@ def main(argv: Sequence[str] | None = None) -> None:
             workers=args.workers,
             channel=args.registry,
             previous=previous,
+            offline_oci=args.offline_oci,
         )
         if args.qualify_fixtures:
             qualify_fixtures(report, previous=previous)

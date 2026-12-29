@@ -8,11 +8,15 @@ import gzip
 import hashlib
 import io
 import json
+import os
+import random
 import re
 import tarfile
 import tempfile
 import time
 from collections.abc import Mapping
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from pathlib import Path, PurePosixPath
 from typing import Any, BinaryIO, cast
 from urllib.parse import urljoin, urlsplit
@@ -120,6 +124,18 @@ class ContentCache:
                 temp.unlink(missing_ok=True)
 
 
+def _retry_delay(retry_after: str | None, attempt: int) -> float:
+    if retry_after:
+        if retry_after.isdecimal():
+            return float(int(retry_after[:12]))
+        try:
+            when = parsedate_to_datetime(retry_after)
+            return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return 0.5 * 2**attempt + random.uniform(0, 0.25)
+
+
 def fetch(
     url: str,
     limit: int,
@@ -128,24 +144,31 @@ def fetch(
     params: Mapping[str, str] | None = None,
     deadline: float | None = None,
     blob_redirect: bool = False,
+    digest_only: bool = False,
+    auth: tuple[str, str] | None = None,
 ) -> bytes:
-    """Bound a public read and keep Docker authorization on the registry origin."""
+    """Bound reads, with separate limits for retries and blob redirects."""
     deadline = deadline if deadline is not None else time.monotonic() + 25
-    active_headers = headers
-    try:
-        for _ in range(4):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise InspectionError("download_deadline")
-            with requests.get(
+    retries = redirects = 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise InspectionError("download_deadline")
+        retry_after = None
+        try:
+            with requests.request(
+                "HEAD" if digest_only else "GET",
                 url,
                 params=params,
-                headers=active_headers,
+                headers=headers,
+                auth=auth,
                 stream=True,
                 allow_redirects=False,
                 timeout=(min(4, remaining), min(8, remaining)),
             ) as response:
                 if blob_redirect and response.is_redirect:
+                    if redirects == 3:
+                        raise InspectionError("blob_redirect_limit")
                     url = urljoin(url, response.headers["Location"])
                     redirected = urlsplit(url)
                     if (
@@ -155,24 +178,50 @@ def fetch(
                         or redirected.password
                     ):
                         raise InspectionError("unsafe_blob_redirect")
-                    active_headers = None
-                    params = None
+                    headers = params = auth = None
+                    redirects += 1
                     continue
-                if response.status_code == 429:
-                    raise InspectionError("registry_rate_limited")
-                if response.status_code != 200:
-                    raise InspectionError(f"artifact_http_{response.status_code}")
-                chunks = bytearray()
-                for chunk in response.iter_content(64 * 1024):
-                    if time.monotonic() > deadline:
-                        raise InspectionError("download_deadline")
-                    chunks.extend(chunk)
-                    if len(chunks) > limit:
-                        raise InspectionError("download_size_limit")
-                return bytes(chunks)
-    except requests.RequestException as exc:
-        raise InspectionError("artifact_unreachable") from exc
-    raise InspectionError("blob_redirect_limit")
+                if response.status_code == 200:
+                    if digest_only:
+                        digest = response.headers.get("Docker-Content-Digest", "")
+                        if not DIGEST_PATTERN.fullmatch(digest):
+                            raise InspectionError("image_manifest_digest_unavailable")
+                        if response.headers.get("Content-Type", "").split(";", 1)[
+                            0
+                        ] not in OCI_ACCEPT.split(", "):
+                            raise InspectionError("unsupported_image_manifest")
+                        return digest.encode("ascii")
+                    chunks = bytearray()
+                    for chunk in response.iter_content(64 * 1024):
+                        if time.monotonic() > deadline:
+                            raise InspectionError("download_deadline")
+                        chunks.extend(chunk)
+                        if len(chunks) > limit:
+                            raise InspectionError("download_size_limit")
+                    return bytes(chunks)
+                status = response.status_code
+                reason = "registry_rate_limited" if status == 429 else f"artifact_http_{status}"
+                if status not in (429, 500, 502, 503, 504):
+                    raise InspectionError(reason)
+                if (
+                    status == 429
+                    and response.headers.get("RateLimit-Remaining", "").split(";", 1)[0] == "0"
+                ):
+                    raise InspectionError(reason)
+                retry_after = response.headers.get("Retry-After")
+        except (
+            requests.Timeout,
+            requests.ConnectionError,
+            requests.exceptions.ChunkedEncodingError,
+        ):
+            reason = "artifact_unreachable"
+        except requests.RequestException as exc:
+            raise InspectionError("artifact_unreachable") from exc
+        delay = _retry_delay(retry_after, retries)
+        if retries == 3 or time.monotonic() + delay >= deadline:
+            raise InspectionError(reason)
+        time.sleep(delay)
+        retries += 1
 
 
 def airbyte_metadata(repository: str, tag: str) -> tuple[dict[str, Any], str]:
@@ -241,20 +290,32 @@ def _layer_member(data: bytes, filename: str, deadline: float) -> tuple[bytes | 
 class DockerImage:
     """Inspect exact public OCI releases without launching a connector."""
 
-    def __init__(self, repository: str, cache: ContentCache, timeout: float = 25):
+    def __init__(
+        self, repository: str, cache: ContentCache, timeout: float = 25, *, offline: bool = False
+    ):
         if not IMAGE_REPOSITORY.fullmatch(repository):
             raise InspectionError("unsupported_image_repository")
         self.repository = repository
         self.cache = cache
+        self.offline = offline
         self.deadline = time.monotonic() + timeout
         self._token: str | None = None
 
-    def _request(self, kind: str, reference: str, limit: int) -> bytes:
+    def _request(
+        self, kind: str, reference: str, limit: int, *, digest_only: bool = False
+    ) -> bytes:
+        if self.offline:
+            raise InspectionError("oci_cache_miss")
         if self._token is None:
+            username = os.environ.get("DOCKER_HUB_USERNAME")
+            token_secret = os.environ.get("DOCKER_HUB_TOKEN")
+            if bool(username) != bool(token_secret):
+                raise InspectionError("registry_credentials_incomplete")
             token = read_json(
                 fetch(
                     DOCKER_TOKEN_URL,
                     MAX_DOCUMENT,
+                    auth=(username, token_secret) if username and token_secret else None,
                     params={
                         "service": "registry.docker.io",
                         "scope": f"repository:{self.repository}:pull",
@@ -271,7 +332,13 @@ class DockerImage:
             headers={"Accept": OCI_ACCEPT, "Authorization": f"Bearer {self._token}"},
             deadline=self.deadline,
             blob_redirect=kind == "blobs",
+            digest_only=digest_only,
         )
+
+    def tag_digest(self, tag: str) -> str:
+        if not TAG.fullmatch(tag) or tag.lower() == "latest":
+            raise InspectionError("unsupported_image_tag")
+        return self._request("manifests", tag, 0, digest_only=True).decode("ascii")
 
     def manifest(self, reference: str) -> tuple[str, dict[str, Any]]:
         pinned = bool(DIGEST_PATTERN.fullmatch(reference))

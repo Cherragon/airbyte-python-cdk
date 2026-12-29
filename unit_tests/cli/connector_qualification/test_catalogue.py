@@ -76,7 +76,14 @@ def _image_blob(httpserver, repository, tag, layer):
         "layers": [{"digest": digest, "size": len(layer)}],
     }
     raw = json.dumps(document).encode()
-    httpserver.expect_request(f"/v2/{repository}/manifests/{tag}").respond_with_data(raw)
+    image_digest = f"sha256:{sha256(raw)}"
+    httpserver.expect_request(f"/v2/{repository}/manifests/{tag}", method="HEAD").respond_with_data(
+        headers={"Docker-Content-Digest": image_digest},
+        content_type="application/vnd.oci.image.manifest.v1+json",
+    )
+    httpserver.expect_request(
+        f"/v2/{repository}/manifests/{image_digest}", method="GET"
+    ).respond_with_data(raw)
     httpserver.expect_request(f"/v2/{repository}/blobs/{digest}").respond_with_data(layer)
     return f"sha256:{sha256(raw)}"
 
@@ -166,7 +173,9 @@ def test_unpinned_origin_has_no_managed_candidate(registry):
     assert release["manifestEvidence"] == "oci_digest"
     assert release["options"][0]["unsupported"] == ["provider_origin_unpinned"]
     assert result["candidates"] == []
-    assert all(request.method == "GET" for request, _ in registry.log)
+    assert [
+        request.method for request, _ in registry.log if request.path.endswith("/manifests/1.0.2")
+    ] == ["HEAD"]
 
 
 def test_unprofiled_oauth_connector_uses_explicit_account_capability(registry, tmp_path):
@@ -351,7 +360,7 @@ def test_representative_catalogue_scale_preserves_every_unreachable_release(regi
     ).respond_with_data(status=404)
     registry.expect_request(
         re.compile(r"/v2/airbyte/source-native-[0-9]+/manifests/1.0.0")
-    ).respond_with_data(status=429)
+    ).respond_with_data(status=429, headers={"Retry-After": "120"})
     records = [
         {
             "sourceDefinitionId": str(UUID(int=index + 1)),
@@ -522,3 +531,222 @@ def test_explicit_schema_dialects_are_validated_per_release(registry):
         else:
             assert reason in release["issues"]
             assert release["options"] == []
+
+
+def test_registry_retries_temporary_responses_and_scopes_optional_credentials(
+    registry, monkeypatch
+):
+    import base64
+
+    monkeypatch.setenv("DOCKER_HUB_USERNAME", "fixture-user")
+    monkeypatch.setenv("DOCKER_HUB_TOKEN", "fixture-token")
+    repository = "airbyte/source-registry-retry"
+    route = f"/v2/{repository}/manifests/1.0.0"
+    registry.expect_ordered_request("/token").respond_with_json({"token": "anonymous-pull-scope"})
+    registry.expect_ordered_request(route, method="HEAD").respond_with_data(
+        status=503, headers={"Retry-After": "0"}
+    )
+    registry.expect_ordered_request(route, method="HEAD").respond_with_data(
+        status=429, headers={"Retry-After": "0"}
+    )
+    digest = "sha256:" + "a" * 64
+    registry.expect_ordered_request(route, method="HEAD").respond_with_data(
+        headers={"Docker-Content-Digest": digest},
+        content_type="application/vnd.oci.image.manifest.v1+json",
+    )
+
+    assert DockerImage(repository, ContentCache(None)).tag_digest("1.0.0") == digest
+    token_request, *manifest_requests = [request for request, _ in registry.log]
+    credential = base64.b64encode(b"fixture-user:fixture-token").decode()
+    assert token_request.headers["Authorization"] == f"Basic {credential}"
+    assert len(manifest_requests) == 3
+    assert {request.headers["Authorization"] for request in manifest_requests} == {
+        "Bearer anonymous-pull-scope"
+    }
+
+
+def test_inline_request_authorization_does_not_appear_as_no_auth(registry):
+    repository = "airbyte/source-inline-auth"
+    tag = "1.0.0"
+    definition = str(UUID(int=42))
+    source = artifacts.read_yaml(GMAIL_MANIFEST.read_bytes())
+
+    def inline_auth(node):
+        if isinstance(node, dict):
+            if node.get("type") == "HttpRequester":
+                node["authenticator"] = {"type": "NoAuth"}
+                node["request_headers"] = {"authorization": "{{ config['api'] }}"}
+            for value in node.values():
+                inline_auth(value)
+        elif isinstance(node, list):
+            for value in node:
+                inline_auth(value)
+
+    inline_auth(source)
+    manifest = json.dumps(source).encode()
+    registry.expect_request(f"/public/{repository}/{tag}/metadata.yaml").respond_with_data(
+        f"""data:
+  definitionId: {definition}
+  dockerRepository: {repository}
+  dockerImageTag: {tag}
+"""
+    )
+    registry.expect_request(f"/public/{repository}/{tag}/manifest.yaml").respond_with_data(manifest)
+    _image_blob(registry, repository, tag, _oci_layer({MANIFEST_PATH: manifest}))
+    entry = {
+        "dockerRepository": repository,
+        "dockerImageTag": tag,
+        "sourceDefinitionId": definition,
+        "language": "manifest-only",
+        "spec": {
+            "connectionSpecification": {"type": "object", "properties": {"api": {"type": "string"}}}
+        },
+    }
+    report = inspect_catalogue(catalogue={"sources": [entry]})
+    (option,) = report["releases"][0]["options"]
+    assert option["classification"] == "custom_authentication"
+    assert option["status"] == "unsupported"
+    assert option["unsupported"] == ["request_authorization_header_unprofiled"]
+
+
+@pytest.mark.parametrize(
+    "base_image",
+    [
+        "docker.io/airbyte/source-declarative-manifest:7.49.0"
+        "@sha256:349bbed19f7f62315db4f04d87e2b0b52f9fd4b1131d78d6a981db1681d627ad",
+        "docker.io/airbyte/source-declarative-manifest:7.49.0",
+        "docker.io/airbyte/source-declarative-manifest:7.49.0@sha256:" + "1" * 64,
+        None,
+    ],
+)
+def test_generated_material_candidate_requires_digest_verified_original_manifest(
+    registry, tmp_path, base_image
+):
+    from airbyte_cdk.cli.connector_qualification.material_inspection import MaterialInventory
+    from airbyte_cdk.cli.connector_qualification.profiles import canonical_sha256
+
+    repository = "airbyte/source-material-fixture"
+    definition_id = str(UUID(int=73))
+    schema = {
+        "type": "object",
+        "properties": {"token": {"type": "string", "airbyte_secret": True}},
+        "required": ["token"],
+    }
+    spec = {"connectionSpecification": schema}
+    manifest = {
+        "version": "7.53.0",
+        "type": "DeclarativeSource",
+        "check": {"type": "CheckStream", "stream_names": ["records"]},
+        "streams": [
+            {
+                "type": "DeclarativeStream",
+                "name": "records",
+                "retriever": {
+                    "type": "SimpleRetriever",
+                    "requester": {
+                        "type": "HttpRequester",
+                        "url_base": "https://example.com/",
+                        "path": "records",
+                        "authenticator": {
+                            "type": "BearerAuthenticator",
+                            "api_token": "{{ config['token'] }}",
+                        },
+                    },
+                    "record_selector": {
+                        "type": "RecordSelector",
+                        "extractor": {"type": "DpathExtractor", "field_path": []},
+                    },
+                },
+                "schema_loader": {"type": "InlineSchemaLoader", "schema": {"type": "object"}},
+            }
+        ],
+        "spec": {"type": "Spec", "connection_specification": schema},
+    }
+    raw = json.dumps(manifest).encode()
+    registry.expect_request(f"/public/{repository}/1.0.0/metadata.yaml").respond_with_data(
+        f"""data:
+  definitionId: {definition_id}
+  dockerRepository: {repository}
+  dockerImageTag: 1.0.0
+"""
+        + (f"  connectorBuildOptions:\n    baseImage: {base_image}\n" if base_image else "")
+    )
+    registry.expect_request(f"/public/{repository}/1.0.0/manifest.yaml").respond_with_data(raw)
+    digest = _image_blob(registry, repository, "1.0.0", _oci_layer({MANIFEST_PATH: raw}))
+    entry = {
+        "dockerRepository": repository,
+        "dockerImageTag": "1.0.0",
+        "sourceDefinitionId": definition_id,
+        "language": "manifest-only",
+        "allowedHosts": {"hosts": ["example.com"]},
+        "spec": spec,
+    }
+    option = {
+        "sourceImage": f"{repository}:1.0.0",
+        "sourceDigest": digest,
+        "definitionId": definition_id,
+        "specSha256": canonical_sha256(spec),
+        "manifestSha256": sha256(raw),
+        "provider": "material_fixture",
+        "selectors": {},
+        "template": "bearer_token",
+    }
+
+    def inspect(previous=None, offline_oci=False):
+        return inspect_catalogue(
+            catalogue={"sources": [entry]},
+            cache=tmp_path,
+            previous=previous,
+            offline_oci=offline_oci,
+            material_inventory=MaterialInventory.parse_obj(
+                {"schemaVersion": 1, "accountKinds": ["bearer_token"], "options": [option]}
+            ),
+        )
+
+    result = inspect()
+    from airbyte_cdk.cli.connector_qualification.material_inspection import (
+        VERIFIED_MATERIAL_BASE_IMAGES,
+    )
+
+    if base_image not in VERIFIED_MATERIAL_BASE_IMAGES:
+        assert result["candidates"] == []
+        assert result["releases"][0]["options"][0]["unsupported"] == [
+            "material_original_transport_unverified"
+        ]
+        return
+    (candidate,) = result["candidates"]
+    assert candidate["runtime"] is None
+    assert candidate["profile"]["kind"] == "bearer_token"
+    assert candidate["profile"]["mode"] == "MATERIAL"
+    assert result["releases"][0]["manifestEvidence"] == "oci_digest"
+    requests_before = len(
+        [request for request, _ in registry.log if request.path.startswith("/v2/")]
+    )
+    replay = inspect(previous=result, offline_oci=True)
+    assert replay["candidates"] == [candidate]
+    assert replay["releases"][0]["sourceDigestEvidence"] == "previous_report"
+    assert (
+        len([request for request, _ in registry.log if request.path.startswith("/v2/")])
+        == requests_before
+    )
+
+    (tmp_path / digest.removeprefix("sha256:")).write_bytes(b"corrupted")
+    corrupted = inspect(previous=result, offline_oci=True)
+    assert corrupted["candidates"] == []
+    assert corrupted["releases"][0]["options"][0]["unsupported"] == ["invalid_cached_digest"]
+
+    entry["spec"] = {**spec, "advanced_auth": {"auth_flow_type": "oauth2.0"}}
+    option["specSha256"] = canonical_sha256(entry["spec"])
+    renewable = inspect(previous=result, offline_oci=True)
+    assert renewable["candidates"] == []
+    assert renewable["releases"][0]["options"][0]["classification"] == "oauth"
+    assert renewable["releases"][0]["options"][0]["unsupported"] == [
+        "material_selected_branch_not_static"
+    ]
+
+    option["specSha256"] = "9" * 64
+    mismatch = inspect(previous=result, offline_oci=True)
+    assert mismatch["candidates"] == []
+    assert mismatch["releases"][0]["options"][0]["unsupported"] == [
+        "material_inventory_release_mismatch"
+    ]
